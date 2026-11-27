@@ -1,0 +1,24 @@
+unidock-gnina-fast
+Copyright 2026 YerevaNN
+
+This project builds on and integrates the following upstream open-source projects:
+
+1. GNINA (https://github.com/gnina/gnina)
+   Copyright (c) David Ryan Koes, University of Pittsburgh, and contributors.
+   Dual-licensed under Apache License 2.0 and GPL v2.
+   - Pretrained 3D CNN TorchScript models (dense_1.3.pt, dense_1.3_PT_KD_3.pt,
+     crossdock_default2018_KD_4.pt) are downloaded directly from GNINA v1.3.3
+     and used unmodified.
+   - Atom typing tables (Smina atom types, covalent/XS radii, channel mappings)
+     and piecewise Gaussian-quadratic voxelization (libmolgrid) follow GNINA
+     and Smina specifications.
+
+2. Uni-Dock (https://github.com/dptech-corp/Uni-Dock)
+   Copyright (c) DP Technology and contributors.
+   Licensed under Apache License 2.0.
+   - Used as the external GPU-accelerated molecular docking engine for Stage 1
+     pose generation.
+
+3. AutoDock Vina (https://github.com/ccsb-scripps/AutoDock-Vina) and
+   Smina (https://sourceforge.net/projects/smina/)
+   - Scoring function definitions and PDBQT atom typing conventions.

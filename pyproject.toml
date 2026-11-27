@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "unidock-gnina-fast"
+version = "0.1.0"
+description = "High-throughput GPU molecular docking and GNINA v1.3 3D-CNN rescoring combining Uni-Dock with a Triton GPU voxelizer and C++ OpenMP PDBQT parser."
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.23",
+    "torch>=2.1",
+]
+
+[project.optional-dependencies]
+gpu = ["triton>=2.1"]
+dev = ["pytest>=7.0"]
+
+[project.scripts]
+unidock-gnina = "unidock_gnina.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["unidock_gnina*"]
