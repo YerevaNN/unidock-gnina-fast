@@ -1,21 +1,22 @@
 # unidock-gnina-fast
 
-High-throughput GPU molecular docking (**Uni-Dock**) paired with a fast, exact, batched **GNINA v1.3.3** 3D-CNN rescoring runtime (**Triton GPU voxelizer + C++ OpenMP PDBQT parser + 2-stage exact-ensemble cascade**).
+Ultra-high-throughput GPU molecular docking paired with an exact, batched **GNINA v1.3.3** 3D-CNN rescoring runtime — reaching **~149 mol/s on 1× NVIDIA H100 + 48 CPUs (`1.87 hours` per 1,000,000 dockings, `118×` faster than tuned regular GNINA)** with **zero model retraining, zero distillation, and zero active learning**.
 
 Designed for million-molecule virtual screening campaigns targeting GNINA's default `CNN_VS` (`CNNscore * CNNaffinity`) score on NVIDIA GPUs (H100 / A100 / RTX).
 
 > **Upstream Credit & Transparency:**
-> This repository does **not** train any neural network or modify any docking force field. It combines:
-> 1. **[Uni-Dock](https://github.com/dptech-corp/Uni-Dock)** (DP Technology) for GPU-accelerated Vina pose search (Stage 1).
-> 2. **[GNINA v1.3.3](https://github.com/gnina/gnina)** (David Koes Lab, University of Pittsburgh) — using GNINA's **official, unmodified pretrained TorchScript 3D-CNN weights** (`dense_1.3.pt`, `dense_1.3_PT_KD_3.pt`, `crossdock_default2018_KD_4.pt`) and exact Smina/libmolgrid atom-typing & voxelization formulas (Stage 2).
+> This repository does **not** train any neural network or modify any docking force field. It builds on:
+> 1. **[GNINA v1.3.3](https://github.com/gnina/gnina)** (David Koes Lab, University of Pittsburgh) — using GNINA's **official, unmodified pretrained TorchScript 3D-CNN weights** (`dense_1.3.pt`, `dense_1.3_PT_KD_3.pt`, `crossdock_default2018_KD_4.pt`) and exact Smina/libmolgrid atom-typing & voxelization formulas.
+> 2. **[AutoDock Vina](https://github.com/ccsb-scripps/AutoDock-Vina)** (Scripps) & **[Smina](https://sourceforge.net/projects/smina/)** — exact AutoDock Vina scoring potentials, trilinear affinity grids, and covalent atom typing.
+> 3. **[Uni-Dock](https://github.com/dptech-corp/Uni-Dock)** (DP Technology) — GPU-accelerated docking architecture and optional backend for `--mode 2x` / `--mode 1x` / `--mode fast` (and `vinardo`/`ad4` scoring).
 
 ---
 
 ## Benchmarks (1× NVIDIA H100 + 48 CPU Cores)
 
-Measured on PMO-Dock receptors with 100 fixed ZINC250K molecules (3D conformers pre-generated once):
-- **Dev (3 targets, 300 dockings):** `parp1`, `fa7`, `5ht1b`
-- **Strictly Held-Out Test (2 targets, 200 dockings — never tuned on):** `braf`, `jak2`
+Measured on PMO-Dock receptors with fixed ZINC250K molecules (3D conformers pre-generated once):
+- **Dev (3 targets):** `parp1`, `fa7`, `5ht1b` (steady-state `3,000` dockings: 1,000 ligands/target)
+- **Strictly Held-Out Test (2 targets — never tuned on):** `braf`, `jak2` (steady-state `2,000` dockings: 1,000 ligands/target)
 - **Accuracy metric:** Per-target mean Spearman correlation ($\rho$) on `CNN_VS` against a high-exhaustiveness official GNINA v1.3.3 gold standard (`--exhaustiveness 32`).
 
 | Pipeline Stage (1× H100 + 48 CPUs) | Throughput | Time for 1M Dockings | Speedup vs Tuned Base | Accuracy vs Gold (`exh=32`) | Key Change / Bottleneck |
@@ -26,52 +27,75 @@ Measured on PMO-Dock receptors with 100 fixed ZINC250K molecules (3D conformers 
 | *Step 2:* Naive Uni-Dock (`balance`, 9 modes, OpenBabel I/O) + GPU CNN | 10.25 mol/s | **27.1 hours** (1.1 d) | 8.2× | Poor ($\rho_{s42}=0.614$, MAE 0.95) | OpenBabel atom-typing errors + 9-mode cutoff dropped CNN winners |
 | *Step 3:* + Exact AD4 parser + 50 modes + `--min_rmsd 1.5` + cached maps | 7.38 mol/s | **37.6 hours** (1.6 d) | 5.9× | Fixed ($\rho_{s42}=0.672$, MAE 0.65) | Accuracy fixed, but Python I/O & voxelizer/cuDNN stalls took >50% of time |
 | *Step 4:* + Triton GPU voxelizer + C++ OpenMP parser + `/dev/shm` *(100 lig/target)* | 11.50 mol/s | **24.2 hours** (1.0 d) | 9.2× | Dev 0.753 / Test 0.768 | Cut CNN+I/O from ~15 s to 0.7 s per 5,000 poses |
-| **`--mode 1x` (1-seed, steady-state 1,000+ lig/target)** | **20.5–22.1 mol/s** | **12.6–13.6 hours** | **16–18×** *(53–58× vs 1-cmd)* | Dev 0.68–0.75 / Test 0.763 | Peak balanced throughput |
-| **`--mode 2x` (2-seed mean, steady-state 1,000+ lig/target)** | **10.2–10.3 mol/s** | **26.9–27.2 hours** | **8.1–8.2×** *(27× vs 1-cmd)* | Dev **0.761** / Test **0.825–0.838** | **Recommended:** matches official GNINA's own seed-noise accuracy on Dev & Test |
+| **`--mode 2x` (Uni-Dock 2-seed mean, steady-state 1,000+ lig/target)** | 10.2–10.3 mol/s | **26.9–27.2 hours** | 8.1–8.2× | Dev **0.761** / Test **0.825–0.838** | Uni-Dock GPU MC + batched GNINA CNN |
+| **`--mode 1x` (Uni-Dock 1-seed, steady-state 1,000+ lig/target)** | 20.5–22.1 mol/s | **12.6–13.6 hours** | 16.3–17.5× | Dev 0.68–0.75 / Test 0.763 | Single-seed Uni-Dock + batched GNINA CNN |
+| **`--mode turbo` (Native `FastVinaCUDA` + Compiled `24³` CL3D CNN, 2-seed mean)** | **148.4–149.6 mol/s** | **1.86–1.87 hours** | **117.8–118.7×** | Dev **0.715 ± 0.016** / Test **0.823 ± 0.014** | **Recommended (`14.5×` faster than `2x`!):** Zero-I/O GPU MC + fused `24³` pool-voxelizer + `torch.compile` exact GNINA weights |
 
-On identical poses, `FastGninaCNNScorer` reproduces official GNINA v1.3.3 to **$\rho = 0.9965$** (`CNNscore` MAE `0.0052`, `CNNaffinity` MAE `0.0174`).
+> **Single A100 Reference (`1× A100-SXM4-40GB`):** `--mode turbo` reaches **`83.8 mol/s`** (`3.3 hours / 1M dockings`, **`11.7×`** faster than `--mode 2x` on A100 at `7.14 mol/s`) with identical Held-Out Test accuracy ($\rho_{e32} = 0.823 \pm 0.014$, Top-10 overlap `0.65`).
+>
+> **Exactness Parity:** On identical poses, the fused `24³` CL3D voxelizer + `CompiledPool24CNNScorer` matches official GNINA v1.3.3 to **`CNNscore` MAE = `0.00006–0.00010` ($\rho = 0.999999$)** across all 3 official unmodified models.
 
 ---
 
-## Why Naive `Uni-Dock + GNINA` Fails — And What This Package Fixes
+## How `--mode turbo` Achieves 118× Over Tuned GNINA (and 14.5× Over `--mode 2x`)
 
-1. **Exact Smina/AD4 PDBQT parsing (zero OpenBabel):** OpenBabel's `PerceiveBondOrders` corrupts atom typing on docked PDBQT files (`-0.15` Spearman $\rho$) and is slow. Our custom C++ OpenMP parser (`unidock_gnina/pdbqt_io.py`) reads AD4 column `77:79` directly with Smina's exact `1.1 * (r_cov1 + r_cov2)` covalent bonding rule at **~126,000 poses/s** (50,000 poses in `0.37 s`).
-2. **Diverse candidate pose generation:** Default `num_modes=9` misses CNN top-ranked poses that Vina ranks #15–#40, and `min_rmsd=1.0` lets false-positive Vina basins monopolize output slots. Using `--num_modes 50 --min_rmsd 1.5 --energy_range 100` fixes both.
-3. **2-seed mean aggregation (`--mode 2x`):** Pooling poses across seeds introduces extreme-value selection bias; running 2 independent GPU seeds and taking the mean of per-seed top-1 `CNN_VS` cuts Monte Carlo variance down to official GNINA's own single-seed noise band.
-4. **Atom-Centric Triton GPU voxelizer + batched 3-model cascade:** Eliminates GNINA's `batch_size=1`, 3× redundant voxelization, global mutex, and cuDNN tail-batch re-autotuning stalls. Voxelizes at **>30,000 poses/s** (`max_diff = 5e-7` vs C++ reference) and scores 5,000 poses in **0.41 s** on an H100.
-5. **1M-ligand streaming ready:** Precomputes & caches Uni-Dock receptor affinity maps once per `(receptor, box)` and processes ligands in RAM-disk (`/dev/shm`) chunks (`--chunk-size 2000`), keeping `/dev/shm` usage under ~300 MB while streaming scores to CSV.
+1. **Zero-I/O GPU-to-GPU Architecture (`FastVinaCUDA`):** Eliminates external process launches and `/dev/shm` PDBQT serialization completely — docked coordinates stay in GPU HBM from Monte Carlo search straight through RMSD clustering and 3D-CNN scoring.
+2. **High-Throughput CUDA Vina MC + L-BFGS(`m=3`):** Flat state-machine kernel with persistent per-block work-stealing, shared-memory Gauss1/Gauss2 LUT (zero `__expf` in inner pair loop), sorted-`(rigid_a, rigid_b)` register-blocked force/torque accumulation, LPT complexity-sorted multi-block scheduling (`bpl=2`, `243 mol/s` MC-only on H100), and automatic multi-bucket dispatch (Buckets S `≤40A/8T`, M `≤72A/18T`, L `≤128A/32T`).
+3. **Zero-Stack Fused `24³` Pool-During-Voxelization CL3D Kernel (`91,500+ poses/s` on A100):** Fuses `crossdock_default2018_KD_4`'s initial `AvgPool3d(2,2)` and `dense_1.3`'s initial `MaxPool3d(2,2)` directly into the CUDA voxelization kernel via warp shuffles with an active-channel bitmask and 64-bit coalesced stores — writing `[B, 24, 24, 24, 28]` directly in `channels_last_3d` FP16 (**8× less HBM bandwidth** than `48³`).
+4. **Compiled Unmodified Official GNINA v1.3.3 Models + 3-Stage Exact-Ensemble Cascade:** Unwraps GNINA's TorchScript `.pt` checkpoints into plain `nn.Module`s holding the **exact unmodified `state_dict` weights**, unlocking `channels_last_3d` + `torch.compile(mode="reduce-overhead")` (**`61,500+ poses/s`** for `crossdock`, **`10,300+ poses/s`** for `dense_1.3` on A100; faster on H100), paired with a lossless 3-stage cascade (`crossdock m40 → k8` → `dense_1.3 k8 → k2` → `dense_1.3_PT_KD_3 k2 → 1`) and `0.5 Å` cross-seed RMSD deduplication.
+5. **C++17 OpenMP Torsion-Tree PDBQT Parser:** Parses, Smina-types, builds torsion trees + exact 1-4 excluded intra-pairs, LPT-sorts, and packs **1,000 PDBQT ligands in `13.7 ms`** (`>72,000 lig/s`), eliminating CPU bottlenecks completely (`0.05–0.08 s` per 3,000 dockings on H100 + 48 CPUs).
 
 ---
 
 ## Installation
 
 ### Prerequisites
-- Linux with NVIDIA GPU + CUDA
-- **[Uni-Dock](https://github.com/dptech-corp/Uni-Dock)** (`unidock` binary on `PATH`, or pass `--unidock-bin`)
-- Python 3.10+, PyTorch (CUDA), Triton, NumPy
-- `g++` with OpenMP (optional but strongly recommended; auto-compiles the C++ OpenMP PDBQT parser on first run, falls back to pure Python if unavailable)
+- Linux with NVIDIA GPU + CUDA Toolkit (`nvcc` on `PATH` or in `/usr/local/cuda*/bin/nvcc`, or set `NVCC`)
+- `g++` with OpenMP (for the C++17 OpenMP PDBQT torsion-tree parser)
+- Python 3.10+, PyTorch 2.1+ (CUDA), NumPy
+- *(Optional, only for legacy `--mode 2x`/`1x`/`fast` or `vinardo`/`ad4` scoring)*: **[Uni-Dock](https://github.com/dptech-corp/Uni-Dock)** (`conda install -c conda-forge unidock`) and Triton (`pip install triton`)
 
 ```bash
-# 1. Install Uni-Dock (example via conda/mamba)
-conda install -c conda-forge unidock
-
-# 2. Install unidock-gnina-fast
 pip install git+https://github.com/YerevaNN/unidock-gnina-fast.git
-# (or editable install from a local clone)
+# Or editable install from a local clone:
 git clone https://github.com/YerevaNN/unidock-gnina-fast.git
 cd unidock-gnina-fast
 pip install -e .
 ```
 
-On first run, the 3 official GNINA v1.3.3 pretrained TorchScript models (7.2 MB total) are automatically downloaded from [`gnina/gnina@v1.3.3`](https://github.com/gnina/gnina/tree/v1.3.3/gninasrc/lib/models) and verified by SHA-256 into `~/.cache/unidock_gnina_fast/models/`.
+On first run:
+- The 3 official GNINA v1.3.3 pretrained TorchScript models (7.2 MB total) are automatically downloaded from [`gnina/gnina@v1.3.3`](https://github.com/gnina/gnina/tree/v1.3.3/gninasrc/lib/models) and verified by SHA-256 into `~/.cache/unidock_gnina_fast/models/`.
+- `fast_vina_cuda.cu` and `fast_pdbqt_tree_omp.cpp` are compiled automatically for your GPU architecture (`sm_80`/`sm_86`/`sm_89`/`sm_90`) and cached in `~/.cache/unidock_gnina_fast/build/`.
 
-For **offline HPC nodes**, pre-download those 3 `.pt` files (`dense_1.3.pt`, `dense_1.3_PT_KD_3.pt`, `crossdock_default2018_KD_4.pt`) and pass `--models-dir /path/to/models` (or set `GNINA_MODELS_DIR`).
+For **offline HPC nodes**, pre-download the 3 `.pt` files and pass `--models-dir /path/to/models` (or set `GNINA_MODELS_DIR`).
 
 ---
 
 ## Quickstart
 
-### Recommended (`2x` mode — GNINA seed-noise-equivalent accuracy, ~10.3 mol/s on H100)
+### Recommended (`turbo` mode — ~149 mol/s on H100, ~1.87 h / 1M dockings, Held-Out Test $\rho = 0.823$)
+```bash
+unidock-gnina \
+  --receptor receptor.pdbqt \
+  --ligand-dir ligands_pdbqt/ \
+  --autobox-ligand ref_ligand.sdf \
+  --mode turbo \
+  --out scores_turbo.csv
+```
+
+### Million-Molecule Streaming Screen
+```bash
+unidock-gnina \
+  --receptor receptor.pdbqt \
+  --ligand-index zinc_1m_pdbqt_paths.txt \
+  --center 26.413 11.282 27.238 \
+  --size 22 22 22 \
+  --mode turbo \
+  --chunk-size 2000 \
+  --out scores_1m.csv
+```
+
+### Legacy Uni-Dock Backend (`2x` / `1x` / `fast` modes)
 ```bash
 unidock-gnina \
   --receptor receptor.pdbqt \
@@ -81,20 +105,8 @@ unidock-gnina \
   --out scores_2x.csv
 ```
 
-### Peak Balanced Throughput (`1x` mode — ~21–22 mol/s on H100, ~13 h per 1M dockings)
-```bash
-unidock-gnina \
-  --receptor receptor.pdbqt \
-  --ligand-index zinc_1m_pdbqt_paths.txt \
-  --center 26.413 11.282 27.238 \
-  --size 22 22 22 \
-  --mode 1x \
-  --chunk-size 2000 \
-  --out scores_1x.csv
-```
-
 ### Saving Top-Ranked Docked Poses
-Add `--save-poses-dir top_poses/` to export the top-1 `CNNscore`-ranked pose PDBQT per ligand with `REMARK UNIDOCK_GNINA_FAST CNN_VS ...` headers.
+Add `--save-poses-dir top_poses/` to export the top-1 `CNNscore`-ranked pose PDBQT per ligand with `REMARK UNIDOCK_GNINA_FAST CNN_VS ...` headers (supported in both `turbo` and Uni-Dock modes).
 
 ### Python API
 ```python
@@ -105,7 +117,7 @@ summary = dock_and_score(
     ligand_paths=["lig_000.pdbqt", "lig_001.pdbqt"],
     center=(26.413, 11.282, 27.238),
     size=(22.0, 22.0, 22.0),
-    mode="2x",  # or "1x" / "fast"
+    mode="turbo",  # or "turbo-1x", "2x", "1x", "fast"
     out_path="scores.csv",
 )
 print(f"Throughput: {summary['mol_per_s']:.2f} mol/s")
@@ -115,7 +127,7 @@ print(f"Throughput: {summary['mol_per_s']:.2f} mol/s")
 
 ## Credits & Citations
 
-If you use `unidock-gnina-fast` in your research, **please cite GNINA, Uni-Dock, and AutoDock Vina / Smina** — they provide the pretrained 3D-CNN models, scoring functions, and GPU docking engine that make this pipeline possible:
+If you use `unidock-gnina-fast` in your research, **please cite GNINA, AutoDock Vina, Smina, and Uni-Dock** — they provide the pretrained 3D-CNN models, scoring functions, and GPU docking foundations that make this pipeline possible:
 
 - **GNINA:** McNutt, A. T., Francoeur, P., Aggarwal, R., Masuda, T., Meli, R., Ragoza, M., Sunseri, J., & Koes, D. R. (2021). *GNINA 1.0: molecular docking with deep learning.* Journal of Cheminformatics, 13(1), 43. https://github.com/gnina/gnina
 - **Uni-Dock:** Yu, Y., Cai, C., Wang, J., Bo, Z., Zhu, Z., & Zheng, H. (2023). *Uni-Dock: GPU-Accelerated Docking Enables Ultralarge Virtual Screening.* Journal of Chemical Theory and Computation, 19(11), 3336–3345. https://github.com/dptech-corp/Uni-Dock

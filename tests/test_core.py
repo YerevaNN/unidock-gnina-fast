@@ -115,3 +115,54 @@ def test_triton_vs_cpu_voxelizer_parity():
     torch.cuda.synchronize()
     max_diff = float(np.max(np.abs(grid_cpu - grid_gpu.cpu().numpy())))
     assert max_diff < 1e-5, f"Triton vs CPU voxelizer max_diff={max_diff}"
+
+
+def test_fastvina_tree_parser_and_cnn_wrappers():
+    """Verify C++17 OpenMP torsion-tree PDBQT parser and exact-weight FastCrossdock/FastDense13."""
+    from unidock_gnina.fast_vina_engine import (
+        FastCrossdock,
+        FastDense13,
+        get_fast_tree_omp_lib,
+        parse_and_bucket_ligands_omp,
+    )
+    from unidock_gnina.models import DEFAULT_MODELS, ensure_gnina_models
+
+    if torch.cuda.is_available():
+        p_lib = get_fast_tree_omp_lib()
+        tree_pdbqt = (
+            "ROOT\n"
+            "ATOM      1  C1  LIG A   1       1.000   2.000   3.000  1.00  0.00     0.000 C \n"
+            "ATOM      2  O1  LIG A   1       2.300   2.000   3.000  1.00  0.00    -0.300 OA\n"
+            "ENDROOT\n"
+            "BRANCH   2   3\n"
+            "ATOM      3  C2  LIG A   1       3.600   2.000   3.000  1.00  0.00     0.000 C \n"
+            "ENDBRANCH   2   3\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            lp = os.path.join(tmp, "tree_mol.pdbqt")
+            with open(lp, "w") as f:
+                f.write(tree_pdbqt)
+            buckets = parse_and_bucket_ligands_omp(p_lib, [lp], n_threads=2)
+            assert 0 in buckets and buckets[0]["n_lig"] == 1
+            assert int(buckets[0]["lig_nh_g"][0].item()) == 3
+
+        models_dir = os.environ.get("GNINA_MODELS_DIR")
+        if models_dir and os.path.isdir(models_dir):
+            mp = ensure_gnina_models(models_dir=models_dir)
+            x48 = torch.rand(4, 28, 48, 48, 48, dtype=torch.float16, device="cuda")
+            with torch.no_grad():
+                m2_jit = torch.jit.load(mp[DEFAULT_MODELS[2]], map_location="cuda").eval().half()
+                rp, ra = m2_jit(x48)
+                rp = torch.softmax(rp.float(), dim=1)[:, 1]
+                fc = FastCrossdock(m2_jit, skip_init_pool=True).cuda().eval().half().to(memory_format=torch.channels_last_3d)
+                p1, a1 = fc(torch.nn.functional.avg_pool3d(x48, 2, 2).to(memory_format=torch.channels_last_3d))
+                assert float((p1 - rp).abs().max().item()) < 5e-3
+                assert float((a1 - ra.float()).abs().max().item()) < 5e-2
+
+                m0_jit = torch.jit.load(mp[DEFAULT_MODELS[0]], map_location="cuda").eval().half()
+                dp, da = m0_jit(x48)
+                dp = torch.softmax(dp.float(), dim=1)[:, 1]
+                fd = FastDense13(m0_jit, skip_init_pool=True).cuda().eval().half().to(memory_format=torch.channels_last_3d)
+                p2, a2 = fd(torch.nn.functional.max_pool3d(x48, 2, 2).to(memory_format=torch.channels_last_3d))
+                assert float((p2 - dp).abs().max().item()) < 5e-3
+                assert float((a2 - da.float()).abs().max().item()) < 5e-2

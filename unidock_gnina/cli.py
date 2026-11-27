@@ -33,19 +33,19 @@ def main(argv: list[str] | None = None):
     ap = argparse.ArgumentParser(
         prog="unidock-gnina",
         description=(
-            "High-throughput GPU molecular docking (Uni-Dock) + exact batched GNINA v1.3.3 "
-            "3D-CNN rescoring (Triton GPU voxelizer + C++ OpenMP PDBQT parser)."
+            "Ultra-high-throughput GPU molecular docking (FastVinaCUDA / Uni-Dock) + exact batched "
+            "GNINA v1.3.3 3D-CNN rescoring (~149 mol/s on 1x H100, ~1.87 hours per 1M dockings)."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  # Recommended 2x mode (matches official GNINA seed-variance accuracy, ~10.3 mol/s on H100):
+  # Recommended native GPU turbo mode (~149 mol/s on H100, ~1.87h / 1M dockings, Held-Out Test rho=0.823):
+  unidock-gnina --receptor target.pdbqt --ligand-dir ligands_pdbqt/ \\
+      --autobox-ligand ref_lig.sdf --mode turbo --out scores_turbo.csv
+
+  # Legacy Uni-Dock 2x mode (if nvcc is unavailable or using --scoring vinardo/ad4, ~10.3 mol/s on H100):
   unidock-gnina --receptor target.pdbqt --ligand-dir ligands_pdbqt/ \\
       --autobox-ligand ref_lig.sdf --mode 2x --out scores_2x.csv
-
-  # Peak-throughput 1x mode (~21-22 mol/s on H100, ~13h per 1M dockings):
-  unidock-gnina --receptor target.pdbqt --ligand-index zinc_1m.txt \\
-      --center 26.413 11.282 27.238 --size 22 22 22 --mode 1x --out scores_1x.csv
 """,
     )
     ap.add_argument("--receptor", required=True, help="Receptor PDBQT file.")
@@ -61,25 +61,27 @@ Examples:
 
     ap.add_argument(
         "--mode",
-        default="2x",
+        default="turbo",
         choices=list(MODE_PRESETS.keys()),
         help=(
             "Speed/accuracy preset: "
-            "'2x' (recommended, 2-seed mean, GNINA seed-noise-equivalent, ~10.3 mol/s on H100), "
-            "'1x' (1-seed balance, ~21-22 mol/s on H100), "
-            "'fast' (coarse Stage-1 screen, ~42.5 mol/s on H100)."
+            "'turbo' (recommended, native zero-I/O FastVinaCUDA + compiled 24^3 CL3D GNINA CNN, 2-seed mean, ~149 mol/s on H100), "
+            "'turbo-1x' (1-seed FastVinaCUDA, ~290 mol/s on H100), "
+            "'2x' (Uni-Dock 2-seed mean, ~10.3 mol/s on H100), "
+            "'1x' (Uni-Dock 1-seed balance, ~21-22 mol/s on H100), "
+            "'fast' (Uni-Dock coarse Stage-1 screen, ~42.5 mol/s on H100)."
         ),
     )
     ap.add_argument("--out", required=True, help="Output file path (.csv or .json).")
     ap.add_argument("--save-poses-dir", help="Optional directory to save top-1 CNN-ranked pose PDBQTs.")
     ap.add_argument("--chunk-size", type=int, default=2000, help="Ligands per GPU batch chunk (default: 2000).")
     ap.add_argument("--seed", type=int, default=42, help="Base random seed (default: 42).")
-    ap.add_argument("--unidock-bin", help="Path to `unidock` binary (or set UNIDOCK_BIN).")
+    ap.add_argument("--unidock-bin", help="Path to `unidock` binary (for 2x/1x/fast modes, or set UNIDOCK_BIN).")
     ap.add_argument("--models-dir", help="Directory with GNINA v1.3.3 .pt models (auto-downloads if omitted).")
-    ap.add_argument("--maps-cache-dir", help="Directory to cache precomputed Uni-Dock affinity maps.")
+    ap.add_argument("--maps-cache-dir", help="Directory to cache precomputed Uni-Dock affinity maps (2x/1x/fast).")
     ap.add_argument("--no-maps", action="store_true", help="Disable precomputed Uni-Dock affinity map caching.")
     ap.add_argument("--unidock-cpu", type=int, default=8, help="CPU threads for Uni-Dock grid/prep (default: 8).")
-    ap.add_argument("--parse-threads", type=int, default=16, help="OpenMP threads for PDBQT parser (default: 16).")
+    ap.add_argument("--parse-threads", type=int, default=0, help="OpenMP threads for PDBQT parser (0=auto all CPUs).")
     ap.add_argument("--device", default="cuda", help="Torch device: cuda (default) or cpu.")
 
     adv = ap.add_argument_group("Advanced overrides (optional)")
@@ -89,7 +91,7 @@ Examples:
     adv.add_argument("--num-modes", type=int, default=None)
     adv.add_argument("--min-rmsd", type=float, default=None)
     adv.add_argument("--energy-range", type=float, default=None)
-    adv.add_argument("--cascade-topk", type=int, default=None, help="0 disables cascade (evaluates all 3 models on all poses).")
+    adv.add_argument("--cascade-topk", type=int, default=None, help="0 disables cascade (Uni-Dock modes).")
     adv.add_argument("--precision", choices=["fp16", "bf16", "fp32"], default=None)
     adv.add_argument("--batch-size", type=int, default=None)
     adv.add_argument("--scoring", choices=["vina", "vinardo", "ad4"], default="vina")

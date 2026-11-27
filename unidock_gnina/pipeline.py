@@ -16,6 +16,7 @@ import numpy as np
 import torch
 
 from .cnn_scorer import FastGninaCNNScorer
+from .fast_vina_engine import dock_and_score_fastvina
 from .models import DEFAULT_MODELS, get_cache_dir
 from .pdbqt_io import (
     build_pdbqt_templates,
@@ -25,8 +26,33 @@ from .pdbqt_io import (
 )
 
 MODE_PRESETS: dict[str, dict] = {
-    # Recommended: matches official GNINA v1.3.3 seed-variance accuracy (~10.3 mol/s on H100)
+    # Recommended: zero-I/O native FastVinaCUDA + compiled 24^3 CL3D GNINA CNN (~149 mol/s on H100, 1.87h / 1M)
+    "turbo": {
+        "backend": "fastvina_cuda",
+        "n_seeds": 2,
+        "chains_per_seed": 384,
+        "search_depth": 40,
+        "num_modes": 40,
+        "min_rmsd": 1.5,
+        "energy_range": 100.0,
+        "cascade_k1": 8,
+        "cascade_k2": 2,
+    },
+    # Single-seed native FastVinaCUDA (~290 mol/s on H100, ~1h / 1M dockings)
+    "turbo-1x": {
+        "backend": "fastvina_cuda",
+        "n_seeds": 1,
+        "chains_per_seed": 384,
+        "search_depth": 40,
+        "num_modes": 40,
+        "min_rmsd": 1.5,
+        "energy_range": 100.0,
+        "cascade_k1": 8,
+        "cascade_k2": 2,
+    },
+    # Legacy Uni-Dock 2x: matches official GNINA v1.3.3 seed-variance accuracy (~10.3 mol/s on H100)
     "2x": {
+        "backend": "unidock",
         "search_mode": "balance",
         "n_seeds": 2,
         "seed_agg": "mean",
@@ -38,8 +64,9 @@ MODE_PRESETS: dict[str, dict] = {
         "channels_last": False,
         "batch_size": 128,
     },
-    # Peak balanced throughput: 1-seed (~20.5-22.1 mol/s on H100, ~12.6-13.6 h / 1M dockings)
+    # Legacy Uni-Dock 1x: 1-seed (~20.5-22.1 mol/s on H100, ~12.6-13.6 h / 1M dockings)
     "1x": {
+        "backend": "unidock",
         "search_mode": "balance",
         "n_seeds": 1,
         "seed_agg": "mean",
@@ -51,8 +78,9 @@ MODE_PRESETS: dict[str, dict] = {
         "channels_last": False,
         "batch_size": 128,
     },
-    # Ultra-fast coarse Stage-1 screening (~42.5 mol/s on H100, ~6.5 h / 1M dockings)
+    # Legacy Uni-Dock coarse Stage-1 screening (~42.5 mol/s on H100, ~6.5 h / 1M dockings)
     "fast": {
+        "backend": "unidock",
         "search_mode": "fast",
         "n_seeds": 1,
         "seed_agg": "mean",
@@ -161,7 +189,7 @@ def dock_and_score(
     ligand_paths: Sequence[str],
     center: Sequence[float],
     size: Sequence[float],
-    mode: str = "2x",
+    mode: str = "turbo",
     out_path: str | None = None,
     save_poses_dir: str | None = None,
     unidock_bin: str | None = None,
@@ -171,7 +199,7 @@ def dock_and_score(
     chunk_size: int = 2000,
     seed: int = 42,
     unidock_cpu: int = 8,
-    parse_threads: int = 16,
+    parse_threads: int = 0,
     device: str = "cuda",
     # Optional overrides over preset defaults
     n_seeds: int | None = None,
@@ -187,11 +215,11 @@ def dock_and_score(
     spacing: float = 0.375,
     quiet: bool = False,
 ) -> dict:
-    """Run Uni-Dock GPU pose search + batched GNINA v1.3.3 3D-CNN rescoring.
+    """Run GPU molecular docking + exact batched GNINA v1.3.3 3D-CNN rescoring.
 
-    Supports libraries of arbitrary size (100 to 1,000,000+ ligands) via chunked `/dev/shm`
-    processing and incremental CSV streaming while reusing loaded CNN weights, Triton kernels,
-    and precomputed Uni-Dock affinity maps across all chunks.
+    - `mode="turbo"` / `"turbo-1x"`: Zero-I/O native CUDA AutoDock Vina MC + fused 24^3 CL3D
+      GNINA CNN (~149 mol/s on 1x H100, ~1.87 hours per 1M dockings).
+    - `mode="2x"` / `"1x"` / `"fast"`: Legacy Uni-Dock binary backend + Triton GPU voxelizer.
     """
     if mode not in MODE_PRESETS:
         raise ValueError(f"Unknown mode '{mode}'. Choose from {list(MODE_PRESETS.keys())}.")
@@ -199,6 +227,38 @@ def dock_and_score(
         raise ValueError("No ligand PDBQT files provided.")
 
     cfg = dict(MODE_PRESETS[mode])
+    if cfg.get("backend") == "fastvina_cuda":
+        if scoring != "vina":
+            raise ValueError(
+                f"FastVinaCUDA (`--mode {mode}`) implements exact AutoDock Vina scoring; "
+                f"use `--mode 2x` or `--mode 1x` for `--scoring {scoring}`."
+            )
+        return dock_and_score_fastvina(
+            receptor_path=receptor_path,
+            ligand_paths=ligand_paths,
+            center=center,
+            size=size,
+            mode=mode,
+            out_path=out_path,
+            save_poses_dir=save_poses_dir,
+            models_dir=models_dir,
+            chunk_size=chunk_size,
+            seed=seed,
+            parse_threads=parse_threads,
+            n_seeds=n_seeds if n_seeds is not None else cfg["n_seeds"],
+            chains_per_seed=cfg["chains_per_seed"],
+            search_depth=cfg["search_depth"],
+            num_modes=num_modes if num_modes is not None else cfg["num_modes"],
+            min_rmsd=min_rmsd if min_rmsd is not None else cfg["min_rmsd"],
+            energy_range=energy_range if energy_range is not None else cfg["energy_range"],
+            cascade_k1=cascade_topk if cascade_topk is not None else cfg["cascade_k1"],
+            cascade_k2=cfg["cascade_k2"],
+            spacing=spacing,
+            quiet=quiet,
+        )
+
+    if parse_threads <= 0:
+        parse_threads = 16
     if n_seeds is not None:
         cfg["n_seeds"] = n_seeds
     if seed_agg is not None:
