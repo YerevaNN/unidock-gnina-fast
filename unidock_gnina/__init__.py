@@ -1,6 +1,6 @@
 """unidock-gnina-fast: High-throughput GPU docking (FastVinaCUDA / Uni-Dock) + exact GNINA v1.3.3 3D-CNN rescoring."""
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 from .cnn_scorer import FastGninaCNNScorer
 from .fast_vina_engine import CompiledPool24CNNScorer, dock_and_score_fastvina

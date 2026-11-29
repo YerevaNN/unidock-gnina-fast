@@ -26,7 +26,44 @@ from .pdbqt_io import (
 )
 
 MODE_PRESETS: dict[str, dict] = {
-    # Recommended: zero-I/O native FastVinaCUDA + compiled 24^3 CL3D GNINA CNN (~149 mol/s on H100, 1.87h / 1M)
+    # Recommended flagship (v0.3.0): HyperVinaCUDA (float-SMEM + Boltzmann pocket init + mid-chain exact-polish pruning)
+    # + Static-Receptor TC-Crop S=16 Crossdock + Bit-Exact Zero-Cat AddmmTransposedDense13 (~350 mol/s on H100, ~0.80h / 1M)
+    "hyper": {
+        "backend": "fastvina_cuda",
+        "use_hyper": True,
+        "n_seeds": 2,
+        "chains_per_seed": 320,
+        "search_depth": 40,
+        "num_modes": 40,
+        "min_rmsd": 1.5,
+        "energy_range": 100.0,
+        "cascade_k1": 8,
+        "cascade_k2": 2,
+        "mid_step": 12,
+        "prune_margin": 3.5,
+        "mid_step2": 0,
+        "prune_margin2": 0.0,
+        "score_agg": "top1",
+    },
+    # Ultra-fast single-seed virtual screening (~665 mol/s on H100, ~0.42h / 1M dockings)
+    "hyper-1x": {
+        "backend": "fastvina_cuda",
+        "use_hyper": True,
+        "n_seeds": 1,
+        "chains_per_seed": 320,
+        "search_depth": 40,
+        "num_modes": 40,
+        "min_rmsd": 1.5,
+        "energy_range": 100.0,
+        "cascade_k1": 6,
+        "cascade_k2": 2,
+        "mid_step": 12,
+        "prune_margin": 3.5,
+        "mid_step2": 0,
+        "prune_margin2": 0.0,
+        "score_agg": "mean2",
+    },
+    # v0.2.0 native FastVinaCUDA + compiled 24^3 CL3D GNINA CNN (~149 mol/s on H100, 1.87h / 1M)
     "turbo": {
         "backend": "fastvina_cuda",
         "n_seeds": 2,
@@ -189,7 +226,7 @@ def dock_and_score(
     ligand_paths: Sequence[str],
     center: Sequence[float],
     size: Sequence[float],
-    mode: str = "turbo",
+    mode: str = "hyper",
     out_path: str | None = None,
     save_poses_dir: str | None = None,
     unidock_bin: str | None = None,
@@ -254,6 +291,12 @@ def dock_and_score(
             cascade_k1=cascade_topk if cascade_topk is not None else cfg["cascade_k1"],
             cascade_k2=cfg["cascade_k2"],
             spacing=spacing,
+            use_hyper=bool(cfg.get("use_hyper", False)),
+            mid_step=int(cfg.get("mid_step", 12)),
+            prune_margin=float(cfg.get("prune_margin", 3.5)),
+            mid_step2=int(cfg.get("mid_step2", 0)),
+            prune_margin2=float(cfg.get("prune_margin2", 0.0)),
+            score_agg=str(cfg.get("score_agg", "top1")),
             quiet=quiet,
         )
 

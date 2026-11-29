@@ -34,14 +34,18 @@ def main(argv: list[str] | None = None):
         prog="unidock-gnina",
         description=(
             "Ultra-high-throughput GPU molecular docking (FastVinaCUDA / Uni-Dock) + exact batched "
-            "GNINA v1.3.3 3D-CNN rescoring (~149 mol/s on 1x H100, ~1.87 hours per 1M dockings)."
+            "GNINA v1.3.3 3D-CNN rescoring (~350 mol/s in hyper mode on 1x H100, ~0.80 hours per 1M dockings)."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  # Recommended native GPU turbo mode (~149 mol/s on H100, ~1.87h / 1M dockings, Held-Out Test rho=0.823):
+  # Recommended flagship hyper mode (~350 mol/s on H100, ~0.80h / 1M dockings):
   unidock-gnina --receptor target.pdbqt --ligand-dir ligands_pdbqt/ \\
-      --autobox-ligand ref_lig.sdf --mode turbo --out scores_turbo.csv
+      --autobox-ligand ref_lig.sdf --mode hyper --out scores_hyper.csv
+
+  # Ultra-fast 1-seed screening (~665 mol/s on H100, ~0.42h / 1M dockings):
+  unidock-gnina --receptor target.pdbqt --ligand-dir ligands_pdbqt/ \\
+      --autobox-ligand ref_lig.sdf --mode hyper-1x --out scores_hyper1x.csv
 
   # Legacy Uni-Dock 2x mode (if nvcc is unavailable or using --scoring vinardo/ad4, ~10.3 mol/s on H100):
   unidock-gnina --receptor target.pdbqt --ligand-dir ligands_pdbqt/ \\
@@ -61,11 +65,13 @@ Examples:
 
     ap.add_argument(
         "--mode",
-        default="turbo",
+        default="hyper",
         choices=list(MODE_PRESETS.keys()),
         help=(
             "Speed/accuracy preset: "
-            "'turbo' (recommended, native zero-I/O FastVinaCUDA + compiled 24^3 CL3D GNINA CNN, 2-seed mean, ~149 mol/s on H100), "
+            "'hyper' (recommended v0.3.0 flagship, HyperVinaCUDA + Static-Receptor TC-Crop S=16 + Bit-Exact TransposedDense13, 2-seed mean, ~350 mol/s on H100), "
+            "'hyper-1x' (ultra-fast 1-seed HyperVinaCUDA screening, ~665 mol/s on H100), "
+            "'turbo' (v0.2.0 native zero-I/O FastVinaCUDA + compiled 24^3 CL3D GNINA CNN, 2-seed mean, ~149 mol/s on H100), "
             "'turbo-1x' (1-seed FastVinaCUDA, ~290 mol/s on H100), "
             "'2x' (Uni-Dock 2-seed mean, ~10.3 mol/s on H100), "
             "'1x' (Uni-Dock 1-seed balance, ~21-22 mol/s on H100), "

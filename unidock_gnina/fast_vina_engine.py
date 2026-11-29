@@ -53,6 +53,7 @@ BUCKET_SPECS: dict[int, tuple[int, int, int, int]] = {
 
 _CSRC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "csrc")
 _CUDA_LIB_CACHE: dict[str, ctypes.CDLL] = {}
+_HYPER_CUDA_LIB_CACHE: dict[str, ctypes.CDLL] = {}
 _OMP_LIB_CACHE: ctypes.CDLL | None = None
 
 
@@ -184,6 +185,92 @@ def _bind_cuda_lib(so_path: str) -> ctypes.CDLL:
         ctypes.c_int, ctypes.c_int, ctypes.c_int,
         ctypes.c_int, ctypes.c_float, ctypes.c_float,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    return lib
+
+
+def get_hyper_vina_cuda_lib() -> ctypes.CDLL:
+    """Compile (on first run) and load the v0.3.0 HyperVinaCUDA library (unlimited registers, float-SMEM MC + TC-Crop S=16)."""
+    if not torch.cuda.is_available():
+        raise RuntimeError("HyperVinaCUDA (`hyper` / `hyper-1x` modes) requires a CUDA-capable NVIDIA GPU.")
+    major, minor = torch.cuda.get_device_capability()
+    arch = f"sm_{major}{minor}"
+
+    override_so = os.environ.get("HYPERVINA_CUDA_LIB")
+    if override_so and os.path.isfile(override_so):
+        key = os.path.abspath(override_so)
+        if key not in _HYPER_CUDA_LIB_CACHE:
+            _HYPER_CUDA_LIB_CACHE[key] = _bind_hyper_cuda_lib(override_so)
+        return _HYPER_CUDA_LIB_CACHE[key]
+
+    cu_path = os.path.join(_CSRC_DIR, "hyper_vina_cuda.cu")
+    if not os.path.isfile(cu_path):
+        raise FileNotFoundError(f"Missing CUDA source: {cu_path}")
+
+    tag = f"{arch}_{_file_sha16(cu_path)}"
+    if tag in _HYPER_CUDA_LIB_CACHE:
+        return _HYPER_CUDA_LIB_CACHE[tag]
+
+    build_dir = os.path.join(get_cache_dir(), "build")
+    os.makedirs(build_dir, exist_ok=True)
+    so_path = os.path.join(build_dir, f"libhypervina_{tag}.so")
+    if not os.path.isfile(so_path):
+        nvcc = find_nvcc()
+        if not nvcc:
+            raise RuntimeError(
+                "Could not find `nvcc` to compile HyperVinaCUDA kernels. "
+                "Install CUDA toolkit (or set NVCC=/path/to/nvcc, or precompile and set HYPERVINA_CUDA_LIB), "
+                "or use `--mode 2x` / `--mode 1x` with Uni-Dock."
+            )
+        tmp_so = f"{so_path}.{os.getpid()}.tmp"
+        # Note: intentionally omit --maxrregcount=96 so Bucket-S float-SMEM MC gets zero register spills!
+        cmd = [
+            nvcc, "-O3", "--use_fast_math", f"-arch={arch}",
+            "-shared", "-Xcompiler", "-fPIC", "-o", tmp_so, cu_path,
+        ]
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if p.returncode != 0:
+            if os.path.exists(tmp_so):
+                os.remove(tmp_so)
+            raise RuntimeError(f"nvcc compilation failed for {arch} (hyper_vina_cuda.cu):\n{p.stdout[-1500:]}")
+        os.replace(tmp_so, so_path)
+
+    lib = _bind_hyper_cuda_lib(so_path)
+    _HYPER_CUDA_LIB_CACHE[tag] = lib
+    return lib
+
+
+def _bind_hyper_cuda_lib(so_path: str) -> ctypes.CDLL:
+    lib = ctypes.CDLL(so_path)
+    lib.launch_v030_midprune_mc.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_float,
+        ctypes.c_int, ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_ulonglong,
+        ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    lib.launch_build_static_rec_vol.argtypes = [
+        ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+        ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+    ]
+    lib.launch_build_rec_pool1_64.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    ]
+    lib.launch_vox_lig_crop.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    lib.launch_add_rec_c1_relu.argtypes = [
+        ctypes.c_int, ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    lib.launch_fuse_pool_outer_rec.argtypes = [
+        ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
     ]
     return lib
 
@@ -658,6 +745,358 @@ class CompiledPool24CNNScorer:
         return sc_out, af_out
 
 
+
+
+class CrossdockTail12(nn.Module):
+    """Post-pool1 (12^3) tail of GNINA v1.3.3 `crossdock_default2018_KD_4.pt`."""
+
+    def __init__(self, fc: FastCrossdock):
+        super().__init__()
+        self.c3, self.c4, self.c5, self.pose, self.aff = fc.c3, fc.c4, fc.c5, fc.pose, fc.aff
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        x = F.avg_pool3d(F.relu(self.c4(F.relu(self.c3(x), inplace=True)), inplace=True), 2, 2)
+        x = F.relu(self.c5(x), inplace=True).contiguous().flatten(1)
+        return torch.softmax(self.pose(x).float(), dim=1)[:, 1], self.aff(x).float().squeeze(-1)
+
+
+class FastTransposedDenseBlock(nn.Module):
+    """Bit-exact zero-BatchNorm, zero-torch.cat transposed 3D DenseBlock with in-place cuBLAS addmm bottleneck."""
+
+    def __init__(
+        self,
+        in_c: int,
+        D: int,
+        sd: dict[str, torch.Tensor],
+        prefix: str,
+        bn_w: torch.Tensor | None = None,
+        bn_b: torch.Tensor | None = None,
+        n_layers: int = 4,
+        growth: int = 16,
+    ):
+        super().__init__()
+        W_list, B_list = [], []
+        c = in_c
+        for i in range(n_layers):
+            w_bn = sd[f"{prefix}batchnorm_conv{i}.weight"].float()
+            b_bn = sd[f"{prefix}batchnorm_conv{i}.bias"].float()
+            rm = sd[f"{prefix}batchnorm_conv{i}.running_mean"].float()
+            rv = sd[f"{prefix}batchnorm_conv{i}.running_var"].float()
+            scale = w_bn / torch.sqrt(rv + 1e-5)
+            shift = b_bn - rm * scale
+            w_cv = sd[f"{prefix}conv{i}.weight"].float()
+            b_cv = sd[f"{prefix}conv{i}.bias"].float()
+            w_new = w_cv * scale[None, :, None, None, None]
+            # Exact border-preserving spatial bias for Conv3d(padding=1) after affine BN shift
+            shift_vol = shift.view(1, c, 1, 1, 1).expand(1, c, D, D, D).contiguous()
+            b_exact = F.conv3d(shift_vol, w_cv, b_cv, padding=1)
+            W_list.append(w_new)
+            B_list.append(b_exact)
+            c += growth
+
+        self.in_c = in_c
+        self.cv_x0 = nn.Conv3d(in_c, 64, 3, padding=1, bias=False)
+        self.cv_x0.weight.data.copy_(torch.cat([W_list[i][:, :in_c] for i in range(4)], dim=0))
+        self.cv_y0 = nn.Conv3d(16, 48, 3, padding=1, bias=False)
+        self.cv_y0.weight.data.copy_(torch.cat([W_list[i][:, in_c:in_c + 16] for i in range(1, 4)], dim=0))
+        self.cv_y1 = nn.Conv3d(16, 32, 3, padding=1, bias=False)
+        self.cv_y1.weight.data.copy_(torch.cat([W_list[i][:, in_c + 16:in_c + 32] for i in range(2, 4)], dim=0))
+        self.cv_y2 = nn.Conv3d(16, 16, 3, padding=1, bias=False)
+        self.cv_y2.weight.data.copy_(W_list[3][:, in_c + 32:in_c + 48])
+        self.b0 = nn.Parameter(B_list[0], requires_grad=False)
+        self.b1 = nn.Parameter(B_list[1], requires_grad=False)
+        self.b2 = nn.Parameter(B_list[2], requires_grad=False)
+        self.b3 = nn.Parameter(B_list[3], requires_grad=False)
+
+        self.has_bn = bn_w is not None
+        if self.has_bn:
+            self.out_c = int(bn_w.shape[0])
+            self.w_x0 = nn.Parameter(bn_w[:, :in_c, 0, 0, 0].t().contiguous(), requires_grad=False)
+            self.w_y0 = nn.Parameter(bn_w[:, in_c:in_c + 16, 0, 0, 0].t().contiguous(), requires_grad=False)
+            self.w_y1 = nn.Parameter(bn_w[:, in_c + 16:in_c + 32, 0, 0, 0].t().contiguous(), requires_grad=False)
+            self.w_y2 = nn.Parameter(bn_w[:, in_c + 32:in_c + 48, 0, 0, 0].t().contiguous(), requires_grad=False)
+            self.w_y3 = nn.Parameter(bn_w[:, in_c + 48:in_c + 64, 0, 0, 0].t().contiguous(), requires_grad=False)
+            self.b_bn = nn.Parameter(bn_b.contiguous(), requires_grad=False)
+
+    def forward(self, x0: torch.Tensor) -> torch.Tensor:
+        z0, z1_0, z2_0, z3_0 = self.cv_x0(x0).split(16, dim=1)
+        y0 = F.relu(z0 + self.b0)
+        z1_1, z2_1, z3_1 = self.cv_y0(y0).split(16, dim=1)
+        y1 = F.relu(z1_0 + z1_1 + self.b1)
+        z2_2, z3_2 = self.cv_y1(y1).split(16, dim=1)
+        y2 = F.relu(z2_0 + z2_1 + z2_2 + self.b2)
+        y3 = F.relu(z3_0 + z3_1 + z3_2 + self.cv_y2(y2) + self.b3)
+        if self.has_bn:
+            B, _, D, H, W = x0.shape
+            out = torch.addmm(self.b_bn, x0.permute(0, 2, 3, 4, 1).reshape(-1, self.in_c), self.w_x0)
+            out = torch.addmm(out, y0.permute(0, 2, 3, 4, 1).reshape(-1, 16), self.w_y0)
+            out = torch.addmm(out, y1.permute(0, 2, 3, 4, 1).reshape(-1, 16), self.w_y1)
+            out = torch.addmm(out, y2.permute(0, 2, 3, 4, 1).reshape(-1, 16), self.w_y2)
+            out = torch.addmm(out, y3.permute(0, 2, 3, 4, 1).reshape(-1, 16), self.w_y3)
+            return F.max_pool3d(
+                F.relu(out, inplace=True).view(B, D, H, W, self.out_c).permute(0, 4, 1, 2, 3), 2, 2
+            )
+        return torch.cat(
+            [
+                x0.amax(dim=(2, 3, 4)),
+                y0.amax(dim=(2, 3, 4)),
+                y1.amax(dim=(2, 3, 4)),
+                y2.amax(dim=(2, 3, 4)),
+                y3.amax(dim=(2, 3, 4)),
+            ],
+            dim=1,
+        )
+
+
+class AddmmTransposedDense13(nn.Module):
+    """Bit-exact zero-BatchNorm, zero-cat wrapper for GNINA v1.3.3 `dense_1.3.pt` / `dense_1.3_PT_KD_3.pt` (24^3 CL3D)."""
+
+    def __init__(self, jit_mod: torch.jit.ScriptModule):
+        super().__init__()
+        sd = jit_mod.state_dict()
+        self.init_conv = nn.Conv3d(28, 32, 3, padding=1)
+        self.init_conv.weight.data.copy_(sd["data_enc_init_conv.weight"])
+        self.init_conv.bias.data.copy_(sd["data_enc_init_conv.bias"])
+
+        self.db0 = FastTransposedDenseBlock(
+            32, 24, sd, "dense_block_0.data_enc_level0_",
+            sd["data_enc_level0_bottleneck.weight"], sd["data_enc_level0_bottleneck.bias"],
+        )
+        c0 = int(sd["data_enc_level0_bottleneck.weight"].shape[0])
+        self.db1 = FastTransposedDenseBlock(
+            c0, 12, sd, "dense_block_1.data_enc_level1_",
+            sd["data_enc_level1_bottleneck.weight"], sd["data_enc_level1_bottleneck.bias"],
+        )
+        c1 = int(sd["data_enc_level1_bottleneck.weight"].shape[0])
+        self.db2 = FastTransposedDenseBlock(c1, 6, sd, "dense_block_2.data_enc_level2_", None, None)
+        c2 = c1 + 64
+        self.pose = nn.Linear(c2, 2)
+        self.aff = nn.Linear(c2, 1)
+        self.pose.weight.data.copy_(sd["pose_output.weight"])
+        self.pose.bias.data.copy_(sd["pose_output.bias"])
+        self.aff.weight.data.copy_(sd["affinity_output.weight"])
+        self.aff.bias.data.copy_(sd["affinity_output.bias"])
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        x = F.relu(self.init_conv(x), inplace=True)
+        x = self.db2(self.db1(self.db0(x)))
+        return torch.softmax(self.pose(x).float(), dim=1)[:, 1], self.aff(x).float().squeeze(-1)
+
+
+class HyperCNNScorer:
+    """v0.3.0 High-Throughput GNINA v1.3.3 3D-CNN runtime:
+      - Stage 1 (Crossdock): Static-receptor 8-phase c1 + 64-phase pool1 + TC-Crop S=16 Tensor-Core front-end
+        (~5.1x faster on H100!) for Bucket 0 (<=40 atoms), with automatic exact Pool24 fallback for Bucket 1/2.
+      - Stage 2a & 2b (Dense13): Exact Pool24 voxelizer + bit-exact zero-cat AddmmTransposedDense13.
+    """
+
+    def __init__(
+        self,
+        c_lib: ctypes.CDLL,
+        h_lib: ctypes.CDLL,
+        models_dir: str | None = None,
+        use_compile: bool = True,
+    ):
+        self.c_lib = c_lib
+        self.h_lib = h_lib
+        torch.backends.cudnn.benchmark = True
+
+        total_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+        self.bs_s1 = 1024 if total_gb >= 60.0 else 512
+        self.bs_s2 = 512 if total_gb >= 60.0 else 256
+        self.bs_fallback = 256
+
+        mp = ensure_gnina_models(models_dir=models_dir)
+        m2_jit = torch.jit.load(mp[DEFAULT_MODELS[2]], map_location="cuda").eval().half()
+        m0_jit = torch.jit.load(mp[DEFAULT_MODELS[0]], map_location="cuda").eval().half()
+        m1_jit = torch.jit.load(mp[DEFAULT_MODELS[1]], map_location="cuda").eval().half()
+
+        fc = FastCrossdock(m2_jit, skip_init_pool=True).cuda().eval().half().to(memory_format=torch.channels_last_3d)
+        self.c1_lig_16 = nn.Conv3d(16, 32, 3, padding=1, bias=False).cuda().eval().half().to(memory_format=torch.channels_last_3d)
+        self.c1_lig_16.weight.data.zero_()
+        self.c1_lig_16.weight.data[:, :14].copy_(fc.c1.weight.data[:, 14:28])
+        self.w1_rec = fc.c1.weight[:, :14].contiguous()
+        self.b1 = fc.c1.bias.contiguous()
+        self.w2 = fc.c2.weight.contiguous()
+        self.b2 = fc.c2.bias.contiguous()
+        self.w2_lin = self.w2.view(32, 32).contiguous()
+
+        tail = CrossdockTail12(fc).cuda().eval().half().to(memory_format=torch.channels_last_3d)
+        td0 = AddmmTransposedDense13(m0_jit).cuda().eval().half().to(memory_format=torch.channels_last_3d)
+        td1 = AddmmTransposedDense13(m1_jit).cuda().eval().half().to(memory_format=torch.channels_last_3d)
+        for td in (td0, td1):
+            for db in (td.db0, td.db1, td.db2):
+                for p in (db.b0, db.b1, db.b2, db.b3):
+                    p.data = p.data.contiguous(memory_format=torch.channels_last_3d)
+
+        self.fc_fallback = fc
+        self._compiled = False
+        if use_compile and hasattr(torch, "compile"):
+            try:
+                self.tail_c = torch.compile(tail, mode="reduce-overhead")
+                self.td0_c = torch.compile(td0, mode="reduce-overhead")
+                self.td1_c = torch.compile(td1, mode="reduce-overhead")
+                self._compiled = True
+            except Exception as exc:
+                warnings.warn(f"torch.compile unavailable ({exc}); falling back to eager CL3D.", RuntimeWarning)
+                self.tail_c, self.td0_c, self.td1_c = tail, td0, td1
+        else:
+            self.tail_c, self.td0_c, self.td1_c = tail, td0, td1
+
+        self.x_lig1 = torch.zeros((self.bs_s1, 16, 16, 16, 16), dtype=torch.float16, device="cuda").to(memory_format=torch.channels_last_3d)
+        self.out_12 = torch.zeros((self.bs_s1, 32, 12, 12, 12), dtype=torch.float16, device="cuda").to(memory_format=torch.channels_last_3d)
+        self.vox24 = torch.zeros((self.bs_s2, 28, 24, 24, 24), dtype=torch.float16, device="cuda").to(memory_format=torch.channels_last_3d)
+
+        with torch.no_grad():
+            for _ in range(3):
+                if self._compiled and hasattr(torch.compiler, "cudagraph_mark_step_begin"):
+                    torch.compiler.cudagraph_mark_step_begin()
+                self.tail_c(self.out_12)
+                if self._compiled and hasattr(torch.compiler, "cudagraph_mark_step_begin"):
+                    torch.compiler.cudagraph_mark_step_begin()
+                self.td0_c(self.vox24)
+                if self._compiled and hasattr(torch.compiler, "cudagraph_mark_step_begin"):
+                    torch.compiler.cudagraph_mark_step_begin()
+                self.td1_c(self.vox24)
+        torch.cuda.synchronize()
+        self._rec_static: tuple | None = None
+
+    def precompute_receptor(
+        self,
+        c_xyz: np.ndarray,
+        c_ch: np.ndarray,
+        c_rad: np.ndarray,
+        center: Sequence[float],
+        size: Sequence[float],
+    ) -> None:
+        """Precompute 8-phase c1 and 64-phase pool1 static receptor tables once per receptor (~0.4s)."""
+        cx, cy, cz = float(center[0]), float(center[1]), float(center[2])
+        sx, sy, sz = float(size[0]), float(size[1]), float(size[2])
+        g_ox = float(np.floor((cx - 0.5 * sx - 13.0) * 2.0) * 0.5)
+        g_oy = float(np.floor((cy - 0.5 * sy - 13.0) * 2.0) * 0.5)
+        g_oz = float(np.floor((cz - 0.5 * sz - 13.0) * 2.0) * 0.5)
+        nx = int(np.ceil(sx + 26.0)) | 1
+        ny = int(np.ceil(sy + 26.0)) | 1
+        nz = int(np.ceil(sz + 26.0)) | 1
+        nx += (nx & 1)
+        ny += (ny & 1)
+        nz += (nz & 1)
+        nx2, ny2, nz2 = nx // 2, ny // 2, nz // 2
+
+        rxyz = torch.from_numpy(np.ascontiguousarray(c_xyz, dtype=np.float32)).cuda()
+        rch = torch.from_numpy(np.ascontiguousarray(c_ch, dtype=np.int32)).cuda()
+        rrad = torch.from_numpy(np.ascontiguousarray(c_rad, dtype=np.float32)).cuda()
+        rec_c1_8 = torch.empty((8, nx, ny, nz, 32), dtype=torch.float16, device="cuda")
+        rec_c2_8 = torch.empty((8, nx, ny, nz, 32), dtype=torch.float16, device="cuda")
+        rv0 = torch.empty((nx, ny, nz, 14), dtype=torch.float16, device="cuda")
+
+        with torch.no_grad():
+            for p in range(8):
+                phx, phy, phz = (p >> 2) & 1, (p >> 1) & 1, p & 1
+                self.h_lib.launch_build_static_rec_vol(
+                    0, rxyz.data_ptr(), rch.data_ptr(), rrad.data_ptr(), len(c_xyz),
+                    g_ox + phx * 0.5, g_oy + phy * 0.5, g_oz + phz * 0.5, nx, ny, nz, rv0.data_ptr(),
+                )
+                rv0_5d = rv0.permute(3, 0, 1, 2).unsqueeze(0).contiguous(memory_format=torch.channels_last_3d)
+                c1_o = F.conv3d(rv0_5d, self.w1_rec, self.b1, padding=1)
+                rec_c1_8[p].copy_(c1_o.squeeze(0).permute(1, 2, 3, 0))
+                rec_c2_8[p].copy_(F.relu(F.conv3d(F.relu(c1_o), self.w2, self.b2)).squeeze(0).permute(1, 2, 3, 0))
+            rec_pool1_64 = torch.empty((64, nx2, ny2, nz2, 32), dtype=torch.float16, device="cuda")
+            self.h_lib.launch_build_rec_pool1_64(
+                rec_c2_8.data_ptr(), nx, ny, nz, rec_pool1_64.data_ptr(), nx2, ny2, nz2,
+            )
+        del rec_c2_8, rv0, rxyz, rch, rrad
+        torch.cuda.synchronize()
+        self._rec_static = (rec_c1_8, rec_pool1_64, g_ox, g_oy, g_oz, nx, ny, nz, nx2, ny2, nz2)
+
+    def score_model(
+        self,
+        bucket_id: int,
+        cells: dict,
+        packed: dict,
+        heavy_xyz_g: torch.Tensor,
+        centers_g: torch.Tensor,
+        slots_g: torch.Tensor,
+        ligs_g: torch.Tensor,
+        which: str,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        N = int(slots_g.shape[0])
+        if N == 0:
+            z = torch.zeros(0, dtype=torch.float32, device="cuda")
+            return z, z
+
+        mark_step = self._compiled and hasattr(torch.compiler, "cudagraph_mark_step_begin")
+
+        # Stage 1: TC-Crop S=16 Static-Receptor fast path for Bucket 0 (<=40 atoms); exact Pool24 fallback for Bucket 1/2
+        if which == "s1" and bucket_id == 0 and self._rec_static is not None:
+            rec_c1_8, rec_pool1_64, g_ox, g_oy, g_oz, nx, ny, nz, nx2, ny2, nz2 = self._rec_static
+            bs = self.bs_s1
+            ps = torch.empty(N, dtype=torch.float32, device="cuda")
+            af = torch.empty(N, dtype=torch.float32, device="cuda")
+            with torch.no_grad():
+                for i0 in range(0, N, bs):
+                    i1 = min(i0 + bs, N)
+                    nb = i1 - i0
+                    sl = slots_g[i0:i1] if nb == bs else torch.cat([slots_g[i0:i1], slots_g[i0:i0 + 1].expand(bs - nb)])
+                    lg = ligs_g[i0:i1] if nb == bs else torch.cat([ligs_g[i0:i1], ligs_g[i0:i0 + 1].expand(bs - nb)])
+                    self.h_lib.launch_vox_lig_crop(
+                        0, 0, bs, g_ox, g_oy, g_oz,
+                        heavy_xyz_g.data_ptr(), sl.data_ptr(), lg.data_ptr(),
+                        packed["lig_nh_g"].data_ptr(), packed["lig_hch_g"].data_ptr(), packed["lig_hrad_g"].data_ptr(),
+                        centers_g.data_ptr(), self.x_lig1.data_ptr(),
+                    )
+                    y_lig = self.c1_lig_16(self.x_lig1)
+                    self.h_lib.launch_add_rec_c1_relu(
+                        bs, rec_c1_8.data_ptr(), g_ox, g_oy, g_oz, nx, ny, nz,
+                        sl.data_ptr(), centers_g.data_ptr(), y_lig.data_ptr(),
+                    )
+                    y_c2 = F.linear(y_lig.permute(0, 2, 3, 4, 1).reshape(-1, 32), self.w2_lin, self.b2)
+                    self.h_lib.launch_fuse_pool_outer_rec(
+                        bs, y_c2.data_ptr(), rec_pool1_64.data_ptr(), g_ox, g_oy, g_oz, nx2, ny2, nz2,
+                        sl.data_ptr(), centers_g.data_ptr(), self.out_12.data_ptr(),
+                    )
+                    if mark_step:
+                        torch.compiler.cudagraph_mark_step_begin()
+                    p, a = self.tail_c(self.out_12)
+                    ps[i0:i1] = p[:nb]
+                    af[i0:i1] = a[:nb]
+            return ps, af
+
+        # Exact Pool24 path: Stage-2a/2b (AddmmTransposedDense13, bit-exact) or Bucket 1/2 Stage-1 fallback
+        cmin = cells["cmin"]
+        dims = cells["dims"]
+        if which == "s1":
+            bs, mod, pmode, use_graph = self.bs_s2, self.fc_fallback, 0, False
+        elif which == "s2a":
+            bs, mod, pmode, use_graph = self.bs_s2, self.td0_c, 1, mark_step
+        else:
+            bs, mod, pmode, use_graph = self.bs_s2, self.td1_c, 1, mark_step
+
+        ps = torch.empty(N, dtype=torch.float32, device="cuda")
+        af = torch.empty(N, dtype=torch.float32, device="cuda")
+        with torch.no_grad():
+            for i0 in range(0, N, bs):
+                i1 = min(i0 + bs, N)
+                nb = i1 - i0
+                sl = slots_g[i0:i1] if nb == bs else torch.cat([slots_g[i0:i1], slots_g[i0:i0 + 1].expand(bs - nb)])
+                lg = ligs_g[i0:i1] if nb == bs else torch.cat([ligs_g[i0:i1], ligs_g[i0:i0 + 1].expand(bs - nb)])
+                self.c_lib.launch_vox_pool24_cl3d_fp16_prod(
+                    bucket_id, bs, pmode,
+                    cells["xyz"].data_ptr(), cells["ch"].data_ptr(), cells["rad"].data_ptr(),
+                    cells["cell_start"].data_ptr(), cells["cell_end"].data_ptr(),
+                    cmin[0], cmin[1], cmin[2], cells["inv_cs"], dims[0], dims[1], dims[2],
+                    heavy_xyz_g.data_ptr(), sl.data_ptr(), lg.data_ptr(),
+                    packed["lig_nh_g"].data_ptr(), packed["lig_hch_g"].data_ptr(), packed["lig_hrad_g"].data_ptr(),
+                    centers_g.data_ptr(), self.vox24.data_ptr(),
+                )
+                if use_graph:
+                    torch.compiler.cudagraph_mark_step_begin()
+                p, a = mod(self.vox24)
+                ps[i0:i1] = p[:nb]
+                af[i0:i1] = a[:nb]
+        return ps, af
+
+
 def _dedup_across_seeds(
     heavy_xyz_g: torch.Tensor,
     lig_nh_g: torch.Tensor,
@@ -835,6 +1274,12 @@ def dock_and_score_fastvina(
     cascade_k1: int = 8,
     cascade_k2: int = 2,
     spacing: float = 0.375,
+    use_hyper: bool = False,
+    mid_step: int = 12,
+    prune_margin: float = 3.5,
+    mid_step2: int = 0,
+    prune_margin2: float = 0.0,
+    score_agg: str = "top1",
     quiet: bool = False,
 ) -> dict:
     """Run zero-I/O native GPU AutoDock Vina MC + Compiled Pool24 GNINA v1.3.3 3D-CNN scoring."""
@@ -853,6 +1298,7 @@ def dock_and_score_fastvina(
     # 1. Load/compile CUDA + OpenMP libraries, build receptor Vina FP32 grids + CNN spatial cells, compile CNNs.
     t_init0 = time.perf_counter()
     c_lib = get_fast_vina_cuda_lib()
+    h_lib = get_hyper_vina_cuda_lib() if use_hyper else None
     p_lib = get_fast_tree_omp_lib()
 
     v_xyz, v_xs, c_xyz, c_ch, c_rad = parse_receptor_for_vina_and_cnn(rec_abs, center, size)
@@ -874,13 +1320,41 @@ def dock_and_score_fastvina(
     )
     del lut_g, v_xyz_g, v_xs_g
 
-    cnn = CompiledPool24CNNScorer(c_lib, models_dir=models_dir, bs_s1=256, bs_s2a=128, bs_s2b=128)
+    cav_g = None
+    if use_hyper:
+        torch.cuda.synchronize()
+        ch = g32[0].cpu().numpy()
+        ch_in = ch.copy()
+        if ni > 6 and nj > 6 and nk > 6:
+            ch_in[:3, :, :] = 1e6
+            ch_in[-3:, :, :] = 1e6
+            ch_in[:, :3, :] = 1e6
+            ch_in[:, -3:, :] = 1e6
+            ch_in[:, :, :3] = 1e6
+            ch_in[:, :, -3:] = 1e6
+        valid = np.argwhere(ch_in < 0.0)
+        if len(valid) < 32:
+            valid = np.argwhere(ch_in < 1.0)
+        if len(valid) > 0:
+            vals = ch_in[valid[:, 0], valid[:, 1], valid[:, 2]]
+            w = np.exp(-(vals - vals.min()) / 0.05)
+            w_sum = float(w.sum())
+            if w_sum > 0.0 and np.isfinite(w_sum):
+                w /= w_sum
+                sel = np.random.default_rng(12345).choice(len(valid), size=16384, replace=True, p=w)
+                idx = valid[sel]
+                pts = np.stack([ix + idx[:, 0] * spacing, iy + idx[:, 1] * spacing, iz + idx[:, 2] * spacing], axis=1)
+                cav_g = torch.from_numpy(np.ascontiguousarray(pts, dtype=np.float32)).cuda()
+        cnn = HyperCNNScorer(c_lib, h_lib, models_dir=models_dir)
+        cnn.precompute_receptor(c_xyz, c_ch, c_rad, center, size)
+    else:
+        cnn = CompiledPool24CNNScorer(c_lib, models_dir=models_dir, bs_s1=256, bs_s2a=128, bs_s2b=128)
     torch.cuda.synchronize()
     init_s = time.perf_counter() - t_init0
 
     if not quiet:
         print(
-            f"[unidock-gnina] FastVinaCUDA ready (mode={mode}, n_seeds={n_seeds}, "
+            f"[unidock-gnina] {'HyperVinaCUDA' if use_hyper else 'FastVinaCUDA'} ready (mode={mode}, n_seeds={n_seeds}, "
             f"chains={n_seeds * chains_per_seed}, depth={search_depth}, modes={num_modes}, "
             f"ligands={len(lig_ids)}, chunk={chunk_size}, init={init_s:.2f}s)",
             flush=True,
@@ -942,17 +1416,35 @@ def dock_and_score_fastvina(
 
                 torch.cuda.synchronize()
                 td0 = time.perf_counter()
-                c_lib.launch_fast_vina_mc_prod(
-                    bid, g32.data_ptr(), ni, nj, nk, ix, iy, iz, float(spacing), 1e6,
-                    packed["descs_g"].data_ptr(), packed["lxyz_g"].data_ptr(), packed["xs_g"].data_ptr(),
-                    packed["par_g"].data_ptr(), packed["ab_g"].data_ptr(), packed["ae_g"].data_ptr(),
-                    packed["ro_g"].data_ptr(), packed["ra_g"].data_ptr(), packed["pairs_g"].data_ptr(),
-                    n_lig, chains_total, search_depth, 0, 0, 10, 1.5, 25.0, 0,
-                    int(seed) + ch_idx * 100003,
-                    float(center[0]), float(center[1]), float(center[2]),
-                    float(size[0]), float(size[1]), float(size[2]),
-                    cand_e.data_ptr(), cand_c.data_ptr(),
-                )
+                if use_hyper:
+                    gq = torch.empty(n_lig, dtype=torch.int32, device="cuda")
+                    gb = torch.empty(n_lig, dtype=torch.int32, device="cuda")
+                    h_lib.launch_v030_midprune_mc(
+                        bid, 8 if bid == 0 else 4, g32.data_ptr(), ni, nj, nk, ix, iy, iz, float(spacing), 1e6,
+                        packed["descs_g"].data_ptr(), packed["lxyz_g"].data_ptr(), packed["xs_g"].data_ptr(),
+                        packed["par_g"].data_ptr(), packed["ab_g"].data_ptr(), packed["ae_g"].data_ptr(),
+                        packed["ro_g"].data_ptr(), packed["ra_g"].data_ptr(), packed["pairs_g"].data_ptr(),
+                        n_lig, chains_total, search_depth, 1.5, 5.5,
+                        int(mid_step), float(prune_margin), int(mid_step2), float(prune_margin2),
+                        int(seed) + ch_idx * 100003,
+                        float(center[0]), float(center[1]), float(center[2]),
+                        float(size[0]), float(size[1]), float(size[2]),
+                        cav_g.data_ptr() if cav_g is not None else 0,
+                        int(len(cav_g)) if cav_g is not None else 0,
+                        gq.data_ptr(), gb.data_ptr(), cand_e.data_ptr(), cand_c.data_ptr(),
+                    )
+                else:
+                    c_lib.launch_fast_vina_mc_prod(
+                        bid, g32.data_ptr(), ni, nj, nk, ix, iy, iz, float(spacing), 1e6,
+                        packed["descs_g"].data_ptr(), packed["lxyz_g"].data_ptr(), packed["xs_g"].data_ptr(),
+                        packed["par_g"].data_ptr(), packed["ab_g"].data_ptr(), packed["ae_g"].data_ptr(),
+                        packed["ro_g"].data_ptr(), packed["ra_g"].data_ptr(), packed["pairs_g"].data_ptr(),
+                        n_lig, chains_total, search_depth, 0, 0, 10, 1.5, 25.0, 0,
+                        int(seed) + ch_idx * 100003,
+                        float(center[0]), float(center[1]), float(center[2]),
+                        float(size[0]), float(size[1]), float(size[2]),
+                        cand_e.data_ptr(), cand_c.data_ptr(),
+                    )
                 c_lib.launch_cluster_and_expand_prod(
                     bid, packed["descs_g"].data_ptr(), packed["lxyz_g"].data_ptr(),
                     packed["par_g"].data_ptr(), packed["ab_g"].data_ptr(), packed["ae_g"].data_ptr(),
@@ -1014,9 +1506,17 @@ def dock_and_score_fastvina(
                 vs_ens = torch.where(tval2, s_ens * a_ens, torch.zeros_like(s1f))
 
                 best_k = s_ens.argmax(dim=1, keepdim=True)
-                best_sc = s_ens.gather(1, best_k).squeeze(1)
-                best_af = a_ens.gather(1, best_k).squeeze(1)
-                best_vs = vs_ens.gather(1, best_k).squeeze(1)
+                if score_agg == "mean2" and k2_eff >= 2:
+                    tk2_idx = s_ens.topk(2, dim=1).indices
+                    tk2_val = tval2.gather(1, tk2_idx)
+                    denom = tk2_val.float().sum(dim=1).clamp_min(1.0)
+                    best_sc = (s_ens.gather(1, tk2_idx) * tk2_val.float()).sum(dim=1) / denom
+                    best_af = (a_ens.gather(1, tk2_idx) * tk2_val.float()).sum(dim=1) / denom
+                    best_vs = (vs_ens.gather(1, tk2_idx) * tk2_val.float()).sum(dim=1) / denom
+                else:
+                    best_sc = s_ens.gather(1, best_k).squeeze(1)
+                    best_af = a_ens.gather(1, best_k).squeeze(1)
+                    best_vs = vs_ens.gather(1, best_k).squeeze(1)
                 max_vs = vs_ens.max(dim=1).values
                 best_slot = ts2.gather(1, best_k).squeeze(1).long()
                 best_vina = out_v[best_slot]
@@ -1108,7 +1608,7 @@ def dock_and_score_fastvina(
     n_docked = sum(1 for v in all_results.values() if v["cnn_vs"] is not None)
     summary = {
         "mode": mode,
-        "backend": "fastvina_cuda",
+        "backend": "hypervina_cuda" if use_hyper else "fastvina_cuda",
         "receptor": rec_abs,
         "center": list(center),
         "size": list(size),

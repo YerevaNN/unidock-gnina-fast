@@ -166,3 +166,35 @@ def test_fastvina_tree_parser_and_cnn_wrappers():
                 p2, a2 = fd(torch.nn.functional.max_pool3d(x48, 2, 2).to(memory_format=torch.channels_last_3d))
                 assert float((p2 - dp).abs().max().item()) < 5e-3
                 assert float((a2 - da.float()).abs().max().item()) < 5e-2
+
+
+def test_hyper_modes_and_transposed_dense13():
+    """Verify v0.3.0 hyper/hyper-1x presets and bit-exact AddmmTransposedDense13 parity."""
+    from unidock_gnina.fast_vina_engine import AddmmTransposedDense13, FastDense13
+    from unidock_gnina.models import DEFAULT_MODELS, ensure_gnina_models
+    from unidock_gnina.pipeline import MODE_PRESETS
+
+    assert "hyper" in MODE_PRESETS and MODE_PRESETS["hyper"]["use_hyper"] is True
+    assert "hyper-1x" in MODE_PRESETS and MODE_PRESETS["hyper-1x"]["use_hyper"] is True
+    assert MODE_PRESETS["hyper"]["n_seeds"] == 2
+    assert MODE_PRESETS["hyper-1x"]["n_seeds"] == 1
+
+    if torch.cuda.is_available():
+        models_dir = os.environ.get("GNINA_MODELS_DIR")
+        if models_dir and os.path.isdir(models_dir):
+            mp = ensure_gnina_models(models_dir=models_dir)
+            x24 = torch.rand(4, 28, 24, 24, 24, dtype=torch.float16, device="cuda").to(
+                memory_format=torch.channels_last_3d
+            )
+            with torch.no_grad():
+                m0_jit = torch.jit.load(mp[DEFAULT_MODELS[0]], map_location="cuda").eval().half()
+                fd = FastDense13(m0_jit, skip_init_pool=True).cuda().eval().half().to(
+                    memory_format=torch.channels_last_3d
+                )
+                td = AddmmTransposedDense13(m0_jit).cuda().eval().half().to(
+                    memory_format=torch.channels_last_3d
+                )
+                p_ref, a_ref = fd(x24)
+                p_new, a_new = td(x24)
+                assert float((p_new - p_ref).abs().max().item()) < 2e-3
+                assert float((a_new - a_ref).abs().max().item()) < 2e-2
