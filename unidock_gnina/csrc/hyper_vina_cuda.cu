@@ -127,7 +127,7 @@ __device__ __forceinline__ float eval_pair_v030(
     return e;
 }
 
-template<int MAX_A, int MAX_T, int MAX_R, int MAX_P, int MAX_RUNS, int USE_SMEM_COORDS>
+template<int MAX_A, int MAX_T, int MAX_R, int MAX_P, int MAX_RUNS, int USE_SMEM_COORDS, int BLK = 32>
 __global__ void v030_midprune_mc_kernel(
     const VinaGridDesc gd,
     const LigandDesc* __restrict__ lig_descs,
@@ -140,11 +140,12 @@ __global__ void v030_midprune_mc_kernel(
     float box_cx, float box_cy, float box_cz, float box_sx, float box_sy, float box_sz,
     const float* __restrict__ cavity_pts, int n_cavity,
     int* __restrict__ g_lig_next_chain, int* __restrict__ g_lig_best_ord,
-    float* __restrict__ out_energies, float* __restrict__ out_confs
+    float* __restrict__ out_energies, float* __restrict__ out_confs,
+    const int* __restrict__ lig_subset = nullptr
 ) {
     constexpr int LBFGS_M = 3;
-    int lig_idx = blockIdx.x;
-    if (lig_idx >= n_ligands) return;
+    int lig_idx = (lig_subset != nullptr) ? lig_subset[blockIdx.x] : (int)blockIdx.x;
+    if (lig_idx < 0 || lig_idx >= n_ligands) return;
     const int tid = threadIdx.x;
 
     __shared__ LigandDesc s_desc;
@@ -155,9 +156,9 @@ __global__ void v030_midprune_mc_kernel(
     __shared__ IntraPair s_pairs[MAX_P];
     __shared__ RigidPairRun s_runs[MAX_RUNS];
     __shared__ int s_nruns;
-    __shared__ float s_fx[USE_SMEM_COORDS ? MAX_A : 1][32];
-    __shared__ float s_fy[USE_SMEM_COORDS ? MAX_A : 1][32];
-    __shared__ float s_fz[USE_SMEM_COORDS ? MAX_A : 1][32];
+    __shared__ float s_fx[USE_SMEM_COORDS ? MAX_A : 1][BLK];
+    __shared__ float s_fy[USE_SMEM_COORDS ? MAX_A : 1][BLK];
+    __shared__ float s_fz[USE_SMEM_COORDS ? MAX_A : 1][BLK];
 
     if (tid == 0) s_desc = lig_descs[lig_idx];
     __syncthreads();
@@ -827,6 +828,45 @@ int get_v030_mc_occupancy() {
     int n = 0;
     cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, v030_midprune_mc_kernel<40, 8, 9, 400, 40, 1>, 32, 0);
     return n;
+}
+
+
+void launch_v030_midprune_mc_sub(
+    int sub_mode, int bpl, const float* grid_data, int ni, int nj, int nk,
+    float init_x, float init_y, float init_z, float spacing, float slope,
+    const void* lig_descs, const float* all_local_xyz, const uint8_t* all_xs,
+    const int* all_rigid_parent, const int* all_atom_begin, const int* all_atom_end,
+    const float* all_rel_origin, const float* all_rel_axis, const void* all_pairs,
+    int n_ligands, const int* lig_subset, int n_subset, int do_reset,
+    int chains_per_lig, int search_depth,
+    float v_grid_exp, float exp_cut, int mid_step, float prune_margin, int mid_step2, float prune_margin2,
+    unsigned long long base_seed,
+    float box_cx, float box_cy, float box_cz, float box_sx, float box_sy, float box_sz,
+    const float* cavity_pts, int n_cavity,
+    int* g_lig_next_chain, int* g_lig_best_ord,
+    float* out_energies, float* out_confs,
+    void* stream_ptr
+) {
+    if (n_subset <= 0) return;
+    cudaStream_t stream = (cudaStream_t)stream_ptr;
+    VinaGridDesc gd;
+    gd.data=grid_data; gd.ni=ni; gd.nj=nj; gd.nk=nk; gd.njk=nj*nk; gd.nijk=(size_t)ni*nj*nk;
+    gd.init_x=init_x; gd.init_y=init_y; gd.init_z=init_z;
+    gd.factor_x=gd.factor_y=gd.factor_z=1.0f/spacing;
+    gd.factor_inv_x=gd.factor_inv_y=gd.factor_inv_z=spacing;
+    gd.dim_m1_x=(float)(ni-1); gd.dim_m1_y=(float)(nj-1); gd.dim_m1_z=(float)(nk-1); gd.slope=slope;
+    if (do_reset) {
+        cudaMemsetAsync(g_lig_next_chain, 0, n_ligands * sizeof(int), stream);
+        cudaMemsetAsync(g_lig_best_ord, 0x70, n_ligands * sizeof(int), stream);
+    }
+    dim3 grid(n_subset, bpl);
+    if (sub_mode == 0) {
+        v030_midprune_mc_kernel<28, 8, 9, 256, 40, 1, 128><<<grid, 128, 0, stream>>>(gd, (const LigandDesc*)lig_descs, all_local_xyz, all_xs, all_rigid_parent, all_atom_begin, all_atom_end, all_rel_origin, all_rel_axis, (const IntraPair*)all_pairs, n_ligands, chains_per_lig, search_depth, v_grid_exp, exp_cut, mid_step, prune_margin, mid_step2, prune_margin2, base_seed, box_cx, box_cy, box_cz, box_sx, box_sy, box_sz, cavity_pts, n_cavity, g_lig_next_chain, g_lig_best_ord, out_energies, out_confs, lig_subset);
+    } else if (sub_mode == 1) {
+        v030_midprune_mc_kernel<32, 8, 9, 300, 40, 1, 64><<<grid, 64, 0, stream>>>(gd, (const LigandDesc*)lig_descs, all_local_xyz, all_xs, all_rigid_parent, all_atom_begin, all_atom_end, all_rel_origin, all_rel_axis, (const IntraPair*)all_pairs, n_ligands, chains_per_lig, search_depth, v_grid_exp, exp_cut, mid_step, prune_margin, mid_step2, prune_margin2, base_seed, box_cx, box_cy, box_cz, box_sx, box_sy, box_sz, cavity_pts, n_cavity, g_lig_next_chain, g_lig_best_ord, out_energies, out_confs, lig_subset);
+    } else {
+        v030_midprune_mc_kernel<40, 8, 9, 400, 40, 1, 64><<<grid, 64, 0, stream>>>(gd, (const LigandDesc*)lig_descs, all_local_xyz, all_xs, all_rigid_parent, all_atom_begin, all_atom_end, all_rel_origin, all_rel_axis, (const IntraPair*)all_pairs, n_ligands, chains_per_lig, search_depth, v_grid_exp, exp_cut, mid_step, prune_margin, mid_step2, prune_margin2, base_seed, box_cx, box_cy, box_cz, box_sx, box_sy, box_sz, cavity_pts, n_cavity, g_lig_next_chain, g_lig_best_ord, out_energies, out_confs, lig_subset);
+    }
 }
 
 void launch_v030_midprune_mc(

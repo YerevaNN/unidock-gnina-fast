@@ -21,6 +21,7 @@ import os
 import shutil
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 import warnings
 from typing import Sequence
 
@@ -223,11 +224,11 @@ def get_hyper_vina_cuda_lib() -> ctypes.CDLL:
                 "or use `--mode 2x` / `--mode 1x` with Uni-Dock."
             )
         tmp_so = f"{so_path}.{os.getpid()}.tmp"
-        # Note: intentionally omit --maxrregcount=96 so Bucket-S float-SMEM MC gets zero register spills!
-        cmd = [
-            nvcc, "-O3", "--use_fast_math", f"-arch={arch}",
-            "-shared", "-Xcompiler", "-fPIC", "-o", tmp_so, cu_path,
-        ]
+        # Blackwell (sm_100+) benefits from --maxrregcount=96 for 16 warps/SM multi-warp XXS/XS; Ampere/Hopper prefer unlimited regs.
+        cmd = [nvcc, "-O3", "--use_fast_math", f"-arch={arch}"]
+        if major >= 10:
+            cmd.append("--maxrregcount=96")
+        cmd.extend(["-shared", "-Xcompiler", "-fPIC", "-o", tmp_so, cu_path])
         p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         if p.returncode != 0:
             if os.path.exists(tmp_so):
@@ -267,6 +268,18 @@ def _bind_hyper_cuda_lib(so_path: str) -> ctypes.CDLL:
     lib.launch_add_rec_c1_relu.argtypes = [
         ctypes.c_int, ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_float,
         ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    lib.launch_v030_midprune_mc_sub.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_float,
+        ctypes.c_int, ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_ulonglong,
+        ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p,
     ]
     lib.launch_fuse_pool_outer_rec.argtypes = [
         ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_float,
@@ -441,6 +454,8 @@ def _pack_subset_to_gpu(p_lib: ctypes.CDLL, paths: Sequence[str], orig_indices: 
         "bucket_id": bucket_id,
         "max_a": max_a,
         "orig_idx": global_orig,
+        "na_np": descs_arr["n_atoms"].astype(np.int32, copy=True),
+        "np_np": descs_arr["n_pairs"].astype(np.int32, copy=True),
         "descs_g": torch.from_numpy(descs_arr.view(np.uint8)).cuda(non_blocking=True),
         "lxyz_g": to_gpu_typed(ptrs[1], tot_a * 3, ctypes.c_float, np.float32),
         "xs_g": to_gpu_typed(ptrs[2], tot_a, ctypes.c_uint8, np.uint8),
@@ -498,6 +513,8 @@ def parse_and_bucket_ligands_omp(
 
         packed_s = {
             "n_lig": nv, "bucket_id": 0, "max_a": 40, "orig_idx": orig_idx,
+            "na_np": descs_arr["n_atoms"].astype(np.int32, copy=True),
+            "np_np": descs_arr["n_pairs"].astype(np.int32, copy=True),
             "descs_g": torch.from_numpy(descs_arr.view(np.uint8)).cuda(non_blocking=True),
             "lxyz_g": to_gpu_typed(ptrs[1], tot_a * 3, ctypes.c_float, np.float32),
             "xs_g": to_gpu_typed(ptrs[2], tot_a, ctypes.c_uint8, np.uint8),
@@ -901,9 +918,18 @@ class HyperCNNScorer:
         self.h_lib = h_lib
         torch.backends.cudnn.benchmark = True
 
-        total_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
-        self.bs_s1 = 1024 if total_gb >= 60.0 else 512
-        self.bs_s2 = 512 if total_gb >= 60.0 else 256
+        props = torch.cuda.get_device_properties(0)
+        total_gb = props.total_memory / (1024 ** 3)
+        self._is_blackwell = props.major >= 10
+        if self._is_blackwell and total_gb >= 120.0:
+            self.bs_s1 = 2048
+            self.bs_s2 = 1024
+        elif total_gb >= 60.0:
+            self.bs_s1 = 1024
+            self.bs_s2 = 512
+        else:
+            self.bs_s1 = 512
+            self.bs_s2 = 256
         self.bs_fallback = 256
 
         mp = ensure_gnina_models(models_dir=models_dir)
@@ -922,20 +948,32 @@ class HyperCNNScorer:
         self.w2_lin = self.w2.view(32, 32).contiguous()
 
         tail = CrossdockTail12(fc).cuda().eval().half().to(memory_format=torch.channels_last_3d)
-        td0 = AddmmTransposedDense13(m0_jit).cuda().eval().half().to(memory_format=torch.channels_last_3d)
-        td1 = AddmmTransposedDense13(m1_jit).cuda().eval().half().to(memory_format=torch.channels_last_3d)
-        for td in (td0, td1):
-            for db in (td.db0, td.db1, td.db2):
-                for p in (db.b0, db.b1, db.b2, db.b3):
-                    p.data = p.data.contiguous(memory_format=torch.channels_last_3d)
+        # On Blackwell (sm_100+, 8 TB/s HBM3e + cuDNN 9.15), FastDense13 + 2-stream overlap beats TransposedDense13;
+        # on Ampere/Hopper (sm_80/90), bit-exact zero-cat AddmmTransposedDense13 is ~1.28x faster!
+        if self._is_blackwell:
+            td0 = FastDense13(m0_jit, skip_init_pool=True).cuda().eval().half().to(memory_format=torch.channels_last_3d)
+            td1 = FastDense13(m1_jit, skip_init_pool=True).cuda().eval().half().to(memory_format=torch.channels_last_3d)
+        else:
+            td0 = AddmmTransposedDense13(m0_jit).cuda().eval().half().to(memory_format=torch.channels_last_3d)
+            td1 = AddmmTransposedDense13(m1_jit).cuda().eval().half().to(memory_format=torch.channels_last_3d)
+            for td in (td0, td1):
+                for db in (td.db0, td.db1, td.db2):
+                    for p in (db.b0, db.b1, db.b2, db.b3):
+                        p.data = p.data.contiguous(memory_format=torch.channels_last_3d)
 
         self.fc_fallback = fc
         self._compiled = False
+        self._use_2stream_s2 = False
         if use_compile and hasattr(torch, "compile"):
             try:
                 self.tail_c = torch.compile(tail, mode="reduce-overhead")
-                self.td0_c = torch.compile(td0, mode="reduce-overhead")
-                self.td1_c = torch.compile(td1, mode="reduce-overhead")
+                if self._is_blackwell:
+                    self.td0_c = torch.compile(td0, mode="max-autotune-no-cudagraphs")
+                    self.td1_c = torch.compile(td1, mode="max-autotune-no-cudagraphs")
+                    self._use_2stream_s2 = True
+                else:
+                    self.td0_c = torch.compile(td0, mode="reduce-overhead")
+                    self.td1_c = torch.compile(td1, mode="reduce-overhead")
                 self._compiled = True
             except Exception as exc:
                 warnings.warn(f"torch.compile unavailable ({exc}); falling back to eager CL3D.", RuntimeWarning)
@@ -946,18 +984,28 @@ class HyperCNNScorer:
         self.x_lig1 = torch.zeros((self.bs_s1, 16, 16, 16, 16), dtype=torch.float16, device="cuda").to(memory_format=torch.channels_last_3d)
         self.out_12 = torch.zeros((self.bs_s1, 32, 12, 12, 12), dtype=torch.float16, device="cuda").to(memory_format=torch.channels_last_3d)
         self.vox24 = torch.zeros((self.bs_s2, 28, 24, 24, 24), dtype=torch.float16, device="cuda").to(memory_format=torch.channels_last_3d)
+        self.vox24_alt = (
+            torch.zeros((self.bs_s2, 28, 24, 24, 24), dtype=torch.float16, device="cuda").to(memory_format=torch.channels_last_3d)
+            if self._use_2stream_s2 else None
+        )
+        self._s2_stream = torch.cuda.Stream() if self._use_2stream_s2 else None
 
         with torch.no_grad():
             for _ in range(3):
                 if self._compiled and hasattr(torch.compiler, "cudagraph_mark_step_begin"):
                     torch.compiler.cudagraph_mark_step_begin()
                 self.tail_c(self.out_12)
-                if self._compiled and hasattr(torch.compiler, "cudagraph_mark_step_begin"):
-                    torch.compiler.cudagraph_mark_step_begin()
-                self.td0_c(self.vox24)
-                if self._compiled and hasattr(torch.compiler, "cudagraph_mark_step_begin"):
-                    torch.compiler.cudagraph_mark_step_begin()
-                self.td1_c(self.vox24)
+                if self._use_2stream_s2:
+                    with torch.cuda.stream(self._s2_stream):
+                        self.td0_c(self.vox24)
+                        self.td1_c(self.vox24)
+                else:
+                    if self._compiled and hasattr(torch.compiler, "cudagraph_mark_step_begin"):
+                        torch.compiler.cudagraph_mark_step_begin()
+                    self.td0_c(self.vox24)
+                    if self._compiled and hasattr(torch.compiler, "cudagraph_mark_step_begin"):
+                        torch.compiler.cudagraph_mark_step_begin()
+                    self.td1_c(self.vox24)
         torch.cuda.synchronize()
         self._rec_static: tuple | None = None
 
@@ -1074,6 +1122,40 @@ class HyperCNNScorer:
 
         ps = torch.empty(N, dtype=torch.float32, device="cuda")
         af = torch.empty(N, dtype=torch.float32, device="cuda")
+        if self._use_2stream_s2 and which != "s1" and N > bs:
+            bufs = (self.vox24, self.vox24_alt)
+            ev_vox = (torch.cuda.Event(), torch.cuda.Event())
+            ev_mod = (torch.cuda.Event(), torch.cuda.Event())
+            s_mod = self._s2_stream
+            main_s = torch.cuda.current_stream()
+            with torch.no_grad():
+                for bi, i0 in enumerate(range(0, N, bs)):
+                    cur = bi & 1
+                    i1 = min(i0 + bs, N)
+                    nb = i1 - i0
+                    if bi >= 2:
+                        main_s.wait_event(ev_mod[cur])
+                    sl = slots_g[i0:i1] if nb == bs else torch.cat([slots_g[i0:i1], slots_g[i0:i0 + 1].expand(bs - nb)])
+                    lg = ligs_g[i0:i1] if nb == bs else torch.cat([ligs_g[i0:i1], ligs_g[i0:i0 + 1].expand(bs - nb)])
+                    self.c_lib.launch_vox_pool24_cl3d_fp16_prod(
+                        bucket_id, bs, pmode,
+                        cells["xyz"].data_ptr(), cells["ch"].data_ptr(), cells["rad"].data_ptr(),
+                        cells["cell_start"].data_ptr(), cells["cell_end"].data_ptr(),
+                        cmin[0], cmin[1], cmin[2], cells["inv_cs"], dims[0], dims[1], dims[2],
+                        heavy_xyz_g.data_ptr(), sl.data_ptr(), lg.data_ptr(),
+                        packed["lig_nh_g"].data_ptr(), packed["lig_hch_g"].data_ptr(), packed["lig_hrad_g"].data_ptr(),
+                        centers_g.data_ptr(), bufs[cur].data_ptr(),
+                    )
+                    ev_vox[cur].record(main_s)
+                    with torch.cuda.stream(s_mod):
+                        s_mod.wait_event(ev_vox[cur])
+                        p, a = mod(bufs[cur])
+                        ps[i0:i1] = p[:nb]
+                        af[i0:i1] = a[:nb]
+                        ev_mod[cur].record(s_mod)
+                main_s.wait_stream(s_mod)
+            return ps, af
+
         with torch.no_grad():
             for i0 in range(0, N, bs):
                 i1 = min(i0 + bs, N)
@@ -1089,7 +1171,7 @@ class HyperCNNScorer:
                     packed["lig_nh_g"].data_ptr(), packed["lig_hch_g"].data_ptr(), packed["lig_hrad_g"].data_ptr(),
                     centers_g.data_ptr(), self.vox24.data_ptr(),
                 )
-                if use_graph:
+                if use_graph and not self._use_2stream_s2:
                     torch.compiler.cudagraph_mark_step_begin()
                 p, a = mod(self.vox24)
                 ps[i0:i1] = p[:nb]
@@ -1381,6 +1463,9 @@ def dock_and_score_fastvina(
     chains_total = n_seeds * chains_per_seed
     n_chunks = (len(lig_ids) + chunk_size - 1) // chunk_size
 
+    # Prefetch next chunk's OpenMP parsing in a background thread so CPU I/O overlaps 100% with GPU compute!
+    parse_pool = ThreadPoolExecutor(max_workers=1) if n_chunks > 1 else None
+    next_parse_fut = None
     try:
         for ch_idx in range(n_chunks):
             c0 = ch_idx * chunk_size
@@ -1389,11 +1474,22 @@ def dock_and_score_fastvina(
             c_paths = lig_abs[c0:c1]
             n_ch = len(c_ids)
 
-            torch.cuda.synchronize()
             tp0 = time.perf_counter()
-            buckets = parse_and_bucket_ligands_omp(p_lib, c_paths, n_threads=parse_threads)
+            if next_parse_fut is not None:
+                buckets = next_parse_fut.result()
+                next_parse_fut = None
+            else:
+                buckets = parse_and_bucket_ligands_omp(p_lib, c_paths, n_threads=parse_threads)
             torch.cuda.synchronize()
             dt_parse = time.perf_counter() - tp0
+
+            # Kick off chunk ch_idx+1 parsing in parallel with GPU docking/scoring of chunk ch_idx!
+            if parse_pool is not None and (ch_idx + 1) < n_chunks:
+                nc0 = (ch_idx + 1) * chunk_size
+                nc1 = min(len(lig_ids), nc0 + chunk_size)
+                next_parse_fut = parse_pool.submit(
+                    parse_and_bucket_ligands_omp, p_lib, lig_abs[nc0:nc1], parse_threads
+                )
 
             chunk_rows: list[dict | None] = [None] * n_ch
             chunk_best_confs: dict[int, np.ndarray] = {}
@@ -1419,20 +1515,64 @@ def dock_and_score_fastvina(
                 if use_hyper:
                     gq = torch.empty(n_lig, dtype=torch.int32, device="cuda")
                     gb = torch.empty(n_lig, dtype=torch.int32, device="cuda")
-                    h_lib.launch_v030_midprune_mc(
-                        bid, 8 if bid == 0 else 4, g32.data_ptr(), ni, nj, nk, ix, iy, iz, float(spacing), 1e6,
-                        packed["descs_g"].data_ptr(), packed["lxyz_g"].data_ptr(), packed["xs_g"].data_ptr(),
-                        packed["par_g"].data_ptr(), packed["ab_g"].data_ptr(), packed["ae_g"].data_ptr(),
-                        packed["ro_g"].data_ptr(), packed["ra_g"].data_ptr(), packed["pairs_g"].data_ptr(),
-                        n_lig, chains_total, search_depth, 1.5, 5.5,
-                        int(mid_step), float(prune_margin), int(mid_step2), float(prune_margin2),
-                        int(seed) + ch_idx * 100003,
-                        float(center[0]), float(center[1]), float(center[2]),
-                        float(size[0]), float(size[1]), float(size[2]),
-                        cav_g.data_ptr() if cav_g is not None else 0,
-                        int(len(cav_g)) if cav_g is not None else 0,
-                        gq.data_ptr(), gb.data_ptr(), cand_e.data_ptr(), cand_c.data_ptr(),
-                    )
+                    cav_ptr = cav_g.data_ptr() if cav_g is not None else 0
+                    cav_len = int(len(cav_g)) if cav_g is not None else 0
+                    if bid == 0:
+                        na_np = packed["na_np"]
+                        np_np = packed["np_np"]
+                        m_xxs = (na_np <= 28) & (np_np <= 256)
+                        m_xs = (~m_xxs) & (na_np <= 32) & (np_np <= 300)
+                        m_s = (~m_xxs) & (~m_xs)
+                        gq.zero_()
+                        gb.fill_(0x70707070)
+                        main_s = torch.cuda.current_stream()
+                        ev_ready = torch.cuda.Event()
+                        ev_ready.record(main_s)
+                        _sub_keep = []
+                        _sub_streams = []
+                        # Exact 256 concurrent threads/ligand (matches v0.3.0 accuracy & avoids idle warps in hyper-1x!)
+                        # Launch XXS/XS/S concurrently on separate streams so small XS/S subsets overlap with XXS!
+                        for sub_mode, mask, bpl_sub in ((0, m_xxs, 2), (1, m_xs, 4), (2, m_s, 4)):
+                            idxs = np.flatnonzero(mask).astype(np.int32)
+                            if len(idxs) == 0:
+                                continue
+                            s_cur = torch.cuda.Stream()
+                            s_cur.wait_event(ev_ready)
+                            with torch.cuda.stream(s_cur):
+                                sub_g = torch.from_numpy(idxs).cuda(non_blocking=True)
+                                _sub_keep.append(sub_g)
+                                h_lib.launch_v030_midprune_mc_sub(
+                                    sub_mode, bpl_sub, g32.data_ptr(), ni, nj, nk, ix, iy, iz, float(spacing), 1e6,
+                                    packed["descs_g"].data_ptr(), packed["lxyz_g"].data_ptr(), packed["xs_g"].data_ptr(),
+                                    packed["par_g"].data_ptr(), packed["ab_g"].data_ptr(), packed["ae_g"].data_ptr(),
+                                    packed["ro_g"].data_ptr(), packed["ra_g"].data_ptr(), packed["pairs_g"].data_ptr(),
+                                    n_lig, sub_g.data_ptr(), int(len(idxs)), 0,
+                                    chains_total, search_depth, 1.5, 5.5,
+                                    int(mid_step), float(prune_margin), int(mid_step2), float(prune_margin2),
+                                    int(seed) + ch_idx * 100003,
+                                    float(center[0]), float(center[1]), float(center[2]),
+                                    float(size[0]), float(size[1]), float(size[2]),
+                                    cav_ptr, cav_len,
+                                    gq.data_ptr(), gb.data_ptr(), cand_e.data_ptr(), cand_c.data_ptr(),
+                                    s_cur.cuda_stream,
+                                )
+                            _sub_streams.append(s_cur)
+                        for s_cur in _sub_streams:
+                            main_s.wait_stream(s_cur)
+                    else:
+                        h_lib.launch_v030_midprune_mc(
+                            bid, 4, g32.data_ptr(), ni, nj, nk, ix, iy, iz, float(spacing), 1e6,
+                            packed["descs_g"].data_ptr(), packed["lxyz_g"].data_ptr(), packed["xs_g"].data_ptr(),
+                            packed["par_g"].data_ptr(), packed["ab_g"].data_ptr(), packed["ae_g"].data_ptr(),
+                            packed["ro_g"].data_ptr(), packed["ra_g"].data_ptr(), packed["pairs_g"].data_ptr(),
+                            n_lig, chains_total, search_depth, 1.5, 5.5,
+                            int(mid_step), float(prune_margin), int(mid_step2), float(prune_margin2),
+                            int(seed) + ch_idx * 100003,
+                            float(center[0]), float(center[1]), float(center[2]),
+                            float(size[0]), float(size[1]), float(size[2]),
+                            cav_ptr, cav_len,
+                            gq.data_ptr(), gb.data_ptr(), cand_e.data_ptr(), cand_c.data_ptr(),
+                        )
                 else:
                     c_lib.launch_fast_vina_mc_prod(
                         bid, g32.data_ptr(), ni, nj, nk, ix, iy, iz, float(spacing), 1e6,
@@ -1601,6 +1741,8 @@ def dock_and_score_fastvina(
                     flush=True,
                 )
     finally:
+        if parse_pool is not None:
+            parse_pool.shutdown(wait=False)
         if csv_file is not None:
             csv_file.close()
 

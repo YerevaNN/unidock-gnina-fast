@@ -1,6 +1,6 @@
 # unidock-gnina-fast
 
-Ultra-high-throughput GPU molecular docking paired with an exact, batched **GNINA v1.3.3** 3D-CNN rescoring runtime — reaching **344–361 mol/s (`--mode hyper`, `0.77–0.81 hours` per 1,000,000 dockings, `273–286×` faster than tuned regular GNINA)** and **650–665 mol/s (`--mode hyper-1x`, `~25 minutes` per 1,000,000 dockings, `516–528×` faster than tuned regular GNINA)** on **1× NVIDIA H100 + 48 CPUs**, with **zero model retraining, zero distillation, and zero active learning**.
+Ultra-high-throughput GPU molecular docking paired with an exact, batched **GNINA v1.3.3** 3D-CNN rescoring runtime — reaching **344–361 mol/s (`--mode hyper`) / 650–665 mol/s (`--mode hyper-1x`) on 1× NVIDIA H100 + 48 CPUs**, and **418–465 mol/s (`--mode hyper`, `0.60–0.66 h / 1M`, `332–369×` vs tuned regular GNINA) / 800–812 mol/s (`--mode hyper-1x`, `~20 minutes / 1M`, `635–645×` vs tuned regular GNINA) on 1× NVIDIA B200 + 48 CPUs**, with **zero model retraining, zero distillation, and zero active learning**.
 
 Designed for million-molecule virtual screening campaigns targeting GNINA's default `CNN_VS` (`CNNscore * CNNaffinity`) score on NVIDIA GPUs (H100 / A100 / RTX).
 
@@ -33,7 +33,17 @@ Measured on PMO-Dock receptors with fixed ZINC250K molecules (3D conformers pre-
 | **`--mode hyper` (`HyperVinaCUDA` + Static-Receptor `TC-Crop` + Zero-Cat `Dense13`, 2-seed)** | **343.9–360.5 mol/s** | **0.77–0.81 hours** | **272.9–286.1×** | Dev **0.722 ± 0.017** / Test **0.801 ± 0.014** | **Recommended (v0.3.0):** Float-SMEM MC + pocket init + mid-chain polish pruning + 5.1× Stage-1 CNN + bit-exact zero-cat Stage-2 (Top-10: `0.64`) |
 | **`--mode hyper-1x` (`HyperVinaCUDA` 1-seed screening)** | **650.5–665.1 mol/s** | **0.42–0.43 hours** | **516.2–527.9×** | Dev **0.666 ± 0.020** / Test **0.773 ± 0.012** | **Ultra-fast 1st-pass screen (~25 min / 1M):** 1-seed `HyperVinaCUDA` + top-2 score averaging (Top-10: `0.57`) |
 
-> **Single A100 Reference (`1× A100-SXM4-40GB`):** `--mode hyper` reaches **`172.4 mol/s`** (`1.61 hours / 1M dockings`, Dev $\rho_{10} = 0.7225 \pm 0.017$) — faster on an A100 than `v0.2.0 --mode turbo` (`83.8 mol/s` on A100 / `148.4 mol/s` on H100).
+### Multi-GPU Architecture Scaling (Single GPU + 48 CPUs)
+
+Measured end-to-end with the same unified `unidock-gnina-fast` codebase (Dev 3,000 dockings / Held-Out Test 2,000 dockings; speedup column strictly vs tuned regular GNINA base `1.26 mol/s`):
+
+| GPU (1× GPU) | `--mode turbo` | `--mode hyper` (2-seed) | `--mode hyper-1x` (1-seed) | Hyper Time / 1M | Hyper-1x Time / 1M |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **1× NVIDIA A100-SXM4-40GB** (`sm_80`) | `83.8 mol/s` (`66.5×`) | **`168.2–172.4 mol/s`** (`133–137×`) | **`317.0 mol/s`** (`252×`) | `1.61–1.65 h` | `0.88 h` |
+| **1× NVIDIA H100 80GB HBM3** (`sm_90`) | `148.4–149.6 mol/s` (`118–119×`) | **`343.9–360.5 mol/s`** (`273–286×`) | **`650.5–665.1 mol/s`** (`516–528×`) | `0.77–0.81 h` | `0.42–0.43 h` |
+| **1× NVIDIA B200 180GB HBM3e** (`sm_100`) | `193.8 mol/s` (`154×`) | **`418.5–465.4 mol/s`** (`332–369×`) | **`800.1–812.3 mol/s`** (`635–645×`) | **`0.60–0.66 h`** | **`0.34–0.35 h`** (~20 min) |
+
+*Streaming multi-chunk B200 (`12,000` dockings, `chunk_size=1000` with double-buffered async CPU parsing):* **`452.3 mol/s`** local (`439.6 mol/s` even on network NFS) in `--mode hyper`, and **`806.6 mol/s`** in `--mode hyper-1x`. Accuracy parity on B200 (`hyper`: Dev $\rho_{20} = 0.713 \pm 0.019$, Held-Out Test $\rho_{10} = 0.788 \pm 0.010$, Top-10 `0.65`; `hyper-1x`: Held-Out Test Top-10 `0.58`).
 >
 > **Exactness Parity:** Stage-2 `AddmmTransposedDense13` is **bit-exact** (`MAE = 0.000000`) to GNINA v1.3.3's `dense_1.3.pt` / `dense_1.3_PT_KD_3.pt` (exact spatial bias preserves `Conv3d(padding=1)` borders after folding `BatchNorm3d`). Stage-1 static-receptor `TC-Crop S=16` achieves $\rho = 0.994\text{--}0.997$ against full `24³` `crossdock_default2018_KD_4.pt` while running **5.1× faster** (`>325,000 poses/s` on H100). Use `--mode turbo` when maximum unpruned multi-subpocket exploration (`Test ρ = 0.823`) is preferred over sub-hour speed.
 
@@ -42,16 +52,17 @@ Measured on PMO-Dock receptors with fixed ZINC250K molecules (3D conformers pre-
 ## How `v0.3.0` (`--mode hyper` / `--mode hyper-1x`) Works
 
 1. **`HyperVinaCUDA` (`unidock_gnina/csrc/hyper_vina_cuda.cu`):**
-   - **Zero-Bank-Conflict Float-SMEM MC (`blk=32`):** Stores per-thread atomic coordinates (`s_fx/s_fy/s_fz[40][32]`) in shared memory (19.7 KB/block, zero register spills), reaching **11 warps/SM on H100** (228 KB SMEM/SM) and **8 warps/SM on A100** with global per-ligand dynamic work queues (`g_lig_next_chain`).
+   - **Zero-Bank-Conflict Multi-Warp Float-SMEM MC (`XXS/XS/S`):** Specializes Bucket 0 into 3 concurrent streams (`XXS ≤28a blk=128`, `XS ≤32a blk=64`, `S ≤40a blk=64`, exact 256 concurrent threads/ligand), sharing static ligand tables (`s_pairs`, `s_local_xyz`) across 2–4 warps to reach up to **16 warps/SM on B200/H100** and **12 warps/SM on A100** (zero register spills).
    - **Scale-Invariant Deep-Pocket Boltzmann Initialization:** Samples initial ligand translations from a Boltzmann distribution ($b = 0.05$) over attractive interior Vina `C_H` grid voxels (`g32[0] < 0`, excluding 3-voxel boundaries), focusing chains directly in the binding groove rather than bulk solvent (automatically falling back to uniform box sampling if no attractive cavity exists).
    - **Deferred Exact Polish & Safe Mid-Chain Pruning:** Runs fast `5.5 Å` soft-wall exploration (`v_grid = 1.5`), performs **100% exact AutoDock Vina `8.0 Å` `L-BFGS(m=3)` polish** (`ls_max=10`, `df_tol=2e-3`) at checkpoint step 12, dynamically prunes hopeless chains (`> lig_best + 3.5 kcal/mol`), and completes surviving chains through step 40 + final exact polish — cutting H100 MC wall time **`2.5×`** (`13.0 s -> 5.2 s` per 3,000 dockings).
    - Multi-bucket (`S/M/L`) kernels cover arbitrary ligands up to 128 atoms / 32 torsions / 4096 intra-pairs.
 2. **Static-Receptor `TC-Crop S=16` Stage-1 CNN (`HyperCNNScorer`, 5.1× faster on H100):**
    - Precomputes the static receptor's 8-phase `0.5 Å` `conv1` volume (`rec_c1_8`) and 64-phase `2.0 Å` `pool1` exterior table (`rec_pool1_64`) **once per receptor (~0.4 s)**.
    - Per batch (`B=1024` on H100 / `B=512` on A100), voxelizes **only the ligand** into a Tensor-Core-aligned `16³ × 16 ch` crop (`±8 Å`), runs cuDNN `c1_lig`, fuses `uint4` static-receptor addition + ReLU, projects `c2` via cuBLAS `F.linear`, fuses interior `AvgPool3d(2,2)` with 1-load exterior `rec_pool1_64` into `12³ × 32 ch`, and executes `torch.compile(CrossdockTail12)` — reaching **`>325,000 poses/s` on H100** (with automatic exact `Pool24` fallback for oversized Bucket M/L ligands).
-3. **Bit-Exact Zero-Cat, Zero-BatchNorm Stage-2 CNN (`AddmmTransposedDense13`):**
+3. **Hardware-Adaptive Bit-Exact Stage-2 CNN (`AddmmTransposedDense13` / Blackwell 2-Stream `FastDense13`):**
+   - Automatically selects bit-exact zero-cat `AddmmTransposedDense13` on Ampere/Hopper (`sm_80`/`sm_90`) and 2-stream overlapped (`vox_pool24 || Dense13`) `max-autotune` `FastDense13` (`BS1=2048, BS2=1024`) on Blackwell (`sm_100+`, 8 TB/s HBM3e + cuDNN 9.15).
    - Algebraically folds all 12 `BatchNorm3d` layers into `Conv3d(padding=1)` with **zero border error** using a precomputed exact 3D spatial bias tensor (2 MB, L2-resident), then transposes each DenseBlock by source tensor (`cv_x0: in→64`, `cv_y0: 16→48`, `cv_y1: 16→32`, `cv_y2: 16→16`) with in-place cuBLAS `torch.addmm` bottlenecks — eliminating all 12 `BatchNorm3d` and all 12 `torch.cat` passes while widening Tensor Core output tiles.
-4. **C++17 OpenMP Torsion-Tree PDBQT Parser:** Parses, Smina-types, builds torsion trees + exact 1-4 excluded intra-pairs, LPT-sorts, and packs **1,000 PDBQT ligands in `~15–20 ms`** (`0.05–0.09 s` per 3,000 dockings on H100 + 48 CPUs).
+4. **Double-Buffered Async C++17 OpenMP Torsion-Tree PDBQT Parser:** Overlaps Chunk `k+1` file I/O & parsing on a background thread with GPU execution of Chunk `k`, hiding disk/NFS latency completely on multi-chunk virtual screens.
 
 ---
 
