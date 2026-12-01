@@ -69,6 +69,7 @@ Examples:
         choices=list(MODE_PRESETS.keys()),
         help=(
             "Speed/accuracy preset: "
+            "'accurate' (high-accuracy v0.4 search + GNINA + blind GenScore GT_ft_0.5 consensus + PB-safe torsion-tree Top-1 polish), "
             "'hyper' (recommended v0.3.0 flagship, HyperVinaCUDA + Static-Receptor TC-Crop S=16 + Bit-Exact TransposedDense13, 2-seed mean, ~350 mol/s on H100), "
             "'hyper-1x' (ultra-fast 1-seed HyperVinaCUDA screening, ~665 mol/s on H100), "
             "'turbo' (v0.2.0 native zero-I/O FastVinaCUDA + compiled 24^3 CL3D GNINA CNN, 2-seed mean, ~149 mol/s on H100), "
@@ -84,6 +85,8 @@ Examples:
     ap.add_argument("--seed", type=int, default=42, help="Base random seed (default: 42).")
     ap.add_argument("--unidock-bin", help="Path to `unidock` binary (for 2x/1x/fast modes, or set UNIDOCK_BIN).")
     ap.add_argument("--models-dir", help="Directory with GNINA v1.3.3 .pt models (auto-downloads if omitted).")
+    ap.add_argument("--genscore-models-dir", help="Directory with GenScore GT_ft_0.5 .pth models for --mode accurate (auto-downloads if omitted).")
+    ap.add_argument("--no-refine", action="store_true", help="Disable Stage-4 torsion-tree Top-1 polish in --mode accurate.")
     ap.add_argument("--maps-cache-dir", help="Directory to cache precomputed Uni-Dock affinity maps (2x/1x/fast).")
     ap.add_argument("--no-maps", action="store_true", help="Disable precomputed Uni-Dock affinity map caching.")
     ap.add_argument("--unidock-cpu", type=int, default=8, help="CPU threads for Uni-Dock grid/prep (default: 8).")
@@ -123,6 +126,8 @@ Examples:
         save_poses_dir=args.save_poses_dir,
         unidock_bin=args.unidock_bin,
         models_dir=args.models_dir,
+        genscore_models_dir=args.genscore_models_dir,
+        refine_top1=(False if args.no_refine else None),
         use_maps=not args.no_maps,
         maps_cache_dir=args.maps_cache_dir,
         chunk_size=args.chunk_size,

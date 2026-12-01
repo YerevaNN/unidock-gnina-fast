@@ -16,6 +16,7 @@ import numpy as np
 import torch
 
 from .cnn_scorer import FastGninaCNNScorer
+from .accurate_engine import dock_and_score_accurate
 from .fast_vina_engine import dock_and_score_fastvina
 from .models import DEFAULT_MODELS, get_cache_dir
 from .pdbqt_io import (
@@ -28,6 +29,24 @@ from .pdbqt_io import (
 MODE_PRESETS: dict[str, dict] = {
     # Recommended flagship (v0.3.2): HyperVinaCUDA (uniform init + smart immediate exact polish + 8-octant spatial pruning on Bucket 0,
     # exact FastVinaCUDA on Bucket 1/2) + radius-aware Static-Receptor TC-Crop S=16 + Bit-Exact Dense13 (matches/beats turbo on redocking & VS)
+    # High-accuracy v0.4 mode: AccurateVinaCUDA (LBFGS_M=8, DOF-adaptive 48+4*nt depth, flexible MC moves,
+    # 512/768/1024 chains/seed) + physics-clean PosePool + GNINA 3-CNN + blind factorized GenScore GT_ft_0.5
+    # + GPU differentiable torsion-tree Top-1 polish with smooth PB-valid steric-clash wall
+    "accurate": {
+        "backend": "accurate_cuda",
+        "n_seeds": 2,
+        "chains_by_bucket": (512, 768, 1024),
+        "base_search_depth": 48,
+        "depth_per_rot": 4,
+        "num_modes": 80,
+        "min_rmsd_by_bucket": (1.25, 1.50, 1.75),
+        "energy_range": 6.0,
+        "box_pad": 2.0,
+        "refine_top1": True,
+        "refine_lambda_vina": 2.0,
+        "refine_steps": 50,
+        "genscore_n_models": 3,
+    },
     "hyper": {
         "backend": "fastvina_cuda",
         "use_hyper": True,
@@ -231,6 +250,8 @@ def dock_and_score(
     save_poses_dir: str | None = None,
     unidock_bin: str | None = None,
     models_dir: str | None = None,
+    genscore_models_dir: str | None = None,
+    refine_top1: bool | None = None,
     use_maps: bool = True,
     maps_cache_dir: str | None = None,
     chunk_size: int = 2000,
@@ -264,6 +285,41 @@ def dock_and_score(
         raise ValueError("No ligand PDBQT files provided.")
 
     cfg = dict(MODE_PRESETS[mode])
+    if cfg.get("backend") == "accurate_cuda":
+        if scoring != "vina":
+            raise ValueError(
+                f"AccurateVinaCUDA (`--mode {mode}`) implements exact AutoDock Vina physics; "
+                f"use `--mode 2x` or `--mode 1x` for `--scoring {scoring}`."
+            )
+        return dock_and_score_accurate(
+            receptor_path=receptor_path,
+            ligand_paths=ligand_paths,
+            center=center,
+            size=size,
+            out_path=out_path,
+            save_poses_dir=save_poses_dir,
+            models_dir=models_dir,
+            genscore_models_dir=genscore_models_dir,
+            chunk_size=min(chunk_size, 256),
+            seed=seed,
+            parse_threads=parse_threads,
+            n_seeds=n_seeds if n_seeds is not None else cfg["n_seeds"],
+            chains_by_bucket=cfg["chains_by_bucket"],
+            base_search_depth=cfg["base_search_depth"],
+            depth_per_rot=cfg["depth_per_rot"],
+            num_modes=num_modes if num_modes is not None else cfg["num_modes"],
+            min_rmsd_by_bucket=(
+                (min_rmsd, min_rmsd, min_rmsd) if min_rmsd is not None else cfg["min_rmsd_by_bucket"]
+            ),
+            energy_range=energy_range if energy_range is not None else cfg["energy_range"],
+            spacing=spacing,
+            box_pad=float(cfg.get("box_pad", 2.0)),
+            refine_top1=cfg["refine_top1"] if refine_top1 is None else refine_top1,
+            refine_lambda_vina=float(cfg.get("refine_lambda_vina", 2.0)),
+            refine_steps=int(cfg.get("refine_steps", 50)),
+            genscore_n_models=int(cfg.get("genscore_n_models", 3)),
+            quiet=quiet,
+        )
     if cfg.get("backend") == "fastvina_cuda":
         if scoring != "vina":
             raise ValueError(

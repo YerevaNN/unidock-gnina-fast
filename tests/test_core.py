@@ -202,3 +202,70 @@ def test_hyper_modes_and_transposed_dense13():
                 p_new, a_new = td(x24)
                 assert float((p_new - p_ref).abs().max().item()) < 2e-3
                 assert float((a_new - a_ref).abs().max().item()) < 2e-2
+
+def test_accurate_mode_components():
+    """Verify v0.4 accurate preset, zero-dependency PureGenScoreGT, and differentiable TorsionTreeRefiner."""
+    from unidock_gnina.genscore_scorer import (
+        PureGenScoreGT,
+        build_pocket_graph_from_box,
+        rdkit_mol_to_ligand_graph,
+        _pdbqt_to_ordered_rdkit_mol,
+    )
+    from unidock_gnina.pipeline import MODE_PRESETS
+    from unidock_gnina.torsion_refiner import _quat_to_rotmat, _rodrigues, _rotmat_to_quat
+
+    assert "accurate" in MODE_PRESETS
+    cfg = MODE_PRESETS["accurate"]
+    assert cfg["backend"] == "accurate_cuda"
+    assert cfg["n_seeds"] == 2
+    assert cfg["chains_by_bucket"] == (512, 768, 1024)
+    assert cfg["refine_top1"] is True
+
+    # Test Rodrigues / quaternion round-trip & smooth gradients near zero
+    rv = torch.tensor([[0.0, 0.0, 0.0], [0.2, -0.3, 0.4]], dtype=torch.float64, requires_grad=True)
+    R = _rodrigues(rv)
+    assert torch.allclose(torch.matmul(R, R.transpose(-1, -2)), torch.eye(3, dtype=torch.float64).expand_as(R), atol=1e-6)
+    q = _rotmat_to_quat(R)
+    R2 = _quat_to_rotmat(q)
+    assert torch.allclose(R, R2, atol=1e-6)
+    R.sum().backward()
+    assert torch.isfinite(rv.grad).all()
+
+    # Test pocket graph builder handles >24 heavy atoms per residue without crashing
+    with tempfile.TemporaryDirectory() as tmp:
+        rec_p = os.path.join(tmp, "rec.pdb")
+        lines = []
+        # Residue 1: 28 heavy atoms (exceeds upstream RES_MAX_NATOMS=24!)
+        for i in range(28):
+            aname = ["N", "CA", "C", "O", "CB"][i] if i < 5 else f"C{i}"
+            lines.append(
+                f"ATOM  {i+1:5d} {aname:<4s} TRP A   1    {1.0 + 0.3*i:8.3f}{2.0:8.3f}{3.0:8.3f}  1.00  0.00           C\n"
+            )
+        lines.append("ATOM     29  N   ALA A   2       2.200   3.500   3.000  1.00  0.00           N\n")
+        lines.append("ATOM     30  CA  ALA A   2       3.200   4.500   3.000  1.00  0.00           C\n")
+        lines.append("END\n")
+        with open(rec_p, "w") as f:
+            f.writelines(lines)
+        pg = build_pocket_graph_from_box(rec_p, center=(2.0, 2.0, 3.0), size=(20.0, 20.0, 20.0), box_pad=2.0)
+        assert pg.n_res == 2 and pg.max_res_atoms == 28
+        assert pg.x.shape == (2, 41) and pg.pos.shape == (2, 28, 3)
+
+        # Test zero-binary PDBQT -> RDKit ligand graph & PureGenScoreGT forward pass
+        lig_p = os.path.join(tmp, "lig.pdbqt")
+        with open(lig_p, "w") as f:
+            f.write(
+                "ROOT\n"
+                "ATOM      1  C1  LIG A   1       1.000   2.000   3.000  1.00  0.00     0.000 C \n"
+                "ATOM      2  O1  LIG A   1       2.250   2.000   3.000  1.00  0.00    -0.300 OA\n"
+                "ATOM      3  C2  LIG A   1       0.200   3.200   3.000  1.00  0.00     0.000 C \n"
+                "ENDROOT\n"
+            )
+        mol = _pdbqt_to_ordered_rdkit_mol(lig_p)
+        lx, lei, lea = rdkit_mol_to_ligand_graph(mol)
+        assert lx.shape == (3, 41) and lea.shape[1] == 10
+        model = PureGenScoreGT(hidden=128, n_gaussians=10, num_layers=6, num_heads=4).eval()
+        with torch.no_grad():
+            ht = model.encode_target(pg.x, pg.edge_attr, pg.edge_index)
+            pi, sig, mu = model.encode_ligand_and_mdn(lx, lea, lei, ht)
+        assert pi.shape == (3, 2, 10) and sig.shape == (3, 2, 10) and mu.shape == (3, 2, 10)
+        assert torch.isfinite(pi).all() and torch.isfinite(sig).all() and torch.isfinite(mu).all()

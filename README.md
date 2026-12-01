@@ -9,6 +9,7 @@ Designed for million-molecule virtual screening campaigns targeting GNINA's defa
 > 1. **[GNINA v1.3.3](https://github.com/gnina/gnina)** (David Koes Lab, University of Pittsburgh) — using GNINA's **official, unmodified pretrained TorchScript 3D-CNN weights** (`dense_1.3.pt`, `dense_1.3_PT_KD_3.pt`, `crossdock_default2018_KD_4.pt`) and exact Smina/libmolgrid atom-typing & voxelization formulas.
 > 2. **[AutoDock Vina](https://github.com/ccsb-scripps/AutoDock-Vina)** (Scripps) & **[Smina](https://sourceforge.net/projects/smina/)** — exact AutoDock Vina scoring potentials, trilinear affinity grids, and covalent atom typing.
 > 3. **[Uni-Dock](https://github.com/dptech-corp/Uni-Dock)** (DP Technology) — GPU-accelerated docking architecture and optional backend for `--mode 2x` / `--mode 1x` / `--mode fast` (and `vinardo`/`ad4` scoring).
+4. **[GenScore](https://github.com/sc8668/GenScore)** (Shen et al., *Chem. Sci.* 2023) — official unmodified `GT_ft_0.5` GraphTransformer + MDN checkpoints (`GT_ft_0.5_{1,2,3}.pth`), implemented in zero-dependency pure PyTorch for `--mode accurate`.
 
 ---
 
@@ -54,6 +55,51 @@ Measured end-to-end with the same unified `unidock-gnina-fast` codebase (Dev 3,0
 | **`--mode hyper` (`v0.3.2` NEW)** | **287 / 428 (67.1%)** | 191 | 62 | 79 | **1.11 Å** | **16 : 16 (McNemar `p = 1.000`)** |
 >
 > **Exactness Parity:** Stage-2 `AddmmTransposedDense13` is **bit-exact** (`MAE = 0.000000`) to GNINA v1.3.3's `dense_1.3.pt` / `dense_1.3_PT_KD_3.pt` (exact spatial bias preserves `Conv3d(padding=1)` borders after folding `BatchNorm3d`). Stage-1 static-receptor `TC-Crop S=16` achieves $\rho = 0.994\text{--}0.997$ against full `24³` `crossdock_default2018_KD_4.pt` while running **5.1× faster** (`>325,000 poses/s` on H100). Use `--mode turbo` when maximum unpruned multi-subpocket exploration (`Test ρ = 0.823`) is preferred over sub-hour speed.
+
+---
+
+---
+
+## High-Accuracy Docking Mode (`--mode accurate`, `search-v2` Branch)
+
+For maximum redocking and pose-prediction accuracy (diverging from stock GNINA/Uni-Dock search and scoring via four modular, scorer-agnostic / synergistic stages):
+
+1. **Stage 1 — `AccurateVinaCUDA` MC Search (`unidock_gnina/csrc/accurate_vina_cuda.cu`):**
+   - `LBFGS_M = 8` curvature history (vs `3`), DOF-adaptive `search_depth = 48 + 4 * n_rot`, balanced rigid-body + concerted multi-torsion crankshaft + coupled MC moves (`mutate_mode = 1`), and flexible chain budgets (`512 / 768 / 1024` chains/seed × 2 seeds).
+   - Lifts Dev-128 raw MC oracle from **92.2% → 98.4%** (`<1 Å`: **75.0% → 89.8%**, Bucket 1: **100%**, Bucket 2: **40% → 80%**), `compute-sanitizer --tool memcheck` verified (**0 errors**).
+2. **Stage 2 — Physics-Clean Pooled `PosePool` Clustering:**
+   - Cross-seed pooled greedy RMSD clustering (`min_rmsd = 1.25 / 1.50 / 1.75 Å` for Buckets 0/1/2, `max_modes = 80`, `ΔVina ≤ 6.0 kcal/mol`, `Vina ≤ 0` clash filter) — keeps **97.7%** clustered oracle on Dev-128 with **0.0%** `V > 0` clashing poses.
+3. **Stage 3 — Orthogonal Consensus Scoring (`GNINA 3-CNN` + Zero-Dependency Factorized `GenScore` + `Vina`):**
+   - Pure-PyTorch/RDKit `PureGenScoreGT` (`unidock_gnina/genscore_scorer.py`, zero `MDAnalysis`/`prody`/`torch_geometric`/`torch_scatter`/`obabel` dependencies; matches `MDAnalysis` pocket graphs to `3.4e-6` while fixing upstream `RES_MAX_NATOMS > 24` crashes for **428/428 = 100%** coverage).
+   - Strictly **blind docking-box pocket extraction** (`box_pad = 2.0 Å`, zero crystal ligand leakage) and exact factorized GPU inference (`target_model` once/receptor, `ligand_model + MDN` once/ligand).
+   - Parameter-free within-ligand ranking: `z(GNINA) + z(GenScore) + 0.5 * z(-Vina)`.
+4. **Stage 4 — Scorer-Agnostic GPU Differentiable Torsion-Tree Polish (`unidock_gnina/torsion_refiner.py`):**
+   - Polishes the winning pose in exact Lie-algebra torsion-tree space `(δt, δr, δθ)` minimizing `-E_GenScore_smooth + 2.0 * E_Vina + PB_steric_wall(0.80)`.
+   - Mathematically preserves covalent bond lengths (`max |Δbond| = 0.0013 Å`), bond angles, rings, and chirality while lifting **PoseBusters physical validity (`PB-valid`) to 98.6%** (**99.8%** protein-clash-free).
+
+### Strictly Held-Out PoseBusters v2 Audit (`n = 428`, 100% Coverage, Production `dock_and_score`)
+
+Stratified SHA-256 split: **Dev (`n = 128`)** used for stage ablations; **Held-Out Test (`n = 300`)** never touched until final production evaluation.
+
+| Split | `v0.3.2` (`< 2 Å`) | **`accurate` (`< 2 Å`)** | **Gain** | Paired `W:L` (McNemar `p`) | **`PB-valid & < 2 Å`** | **`< 1 Å`** | **`< 0.5 Å`** | **`≥ 5 Å` misses** | Median RMSD |
+| :--- | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: |
+| **Dev-128** | 70.3% (90) | **80.5% (103)** | **+10.2 pp** | `20:7` (`1.92e-2`) | **78.9% (101)** | **61.7%** | **37.5%** | `18 → 8` | **0.76 Å** |
+| **Held-Out Test-300** | 66.0% (198) | **78.3% (235)** | **+12.3 pp** | **`43:6` (`5.73e-8`)** | **78.0% (234)** | **54.3%** | **26.0%** | `57 → 21` | **0.88 Å** |
+| **Full PoseBusters-428** | 67.3% (288) | **79.0% (338)** | **+11.7 pp** | **`63:13` (`5.04e-9`)** | **78.3% (335)** | **56.5%** | **29.4%** | **`75 → 29` (-61%)** | **0.85 Å** |
+
+- **Per-bucket gain on Full PoseBusters-428 (`v0.3.2 → accurate`):**
+  - Bucket 0 (`≤40a, ≤8 rot`, `n=264`): `67.8% →` **`79.5%`** (`+11.7 pp`), `<1 Å: 53.8% → 62.9%`
+  - Bucket 1 (`≤72a, ≤18 rot`, `n=148`): `70.3% →` **`79.7%`** (`+9.5 pp`), `<1 Å: 37.8% → 49.3%`
+  - Bucket 2 (`≤128a, ≤32 rot`, `n=16`): `31.2% →` **`62.5%`** (**`+31.2 pp`, doubled!**), `<1 Å: 6.2% → 18.8%`
+- **Additional independent checks:**
+  - **CASF-8 discordant set:** **`7/8 (87.5%) < 2 Å`**, **`8/8 (100%) PB-valid`** (5/8 sub-angstrom: `0.28–0.97 Å`).
+  - **PMO-Dock 5-target VS (`max_cnn_vs` vs GNINA `exh=32`):** Dev $ho = 0.749$ (`Top-10 = 0.57`), Test $ho = 0.785$ (`Top-10 = 0.65`).
+
+```bash
+# High-accuracy docking + consensus scoring + PB-safe torsion-tree polish:
+unidock-gnina --receptor target.pdbqt --ligand-dir ligands_pdbqt/ \
+    --autobox-ligand ref_lig.sdf --mode accurate --out scores_accurate.csv --save-poses-dir poses/
+```
 
 ---
 
