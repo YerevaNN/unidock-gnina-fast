@@ -963,6 +963,7 @@ class HyperCNNScorer:
                         p.data = p.data.contiguous(memory_format=torch.channels_last_3d)
 
         self.fc_fallback = fc
+        self._fc_fallback_compiled = False
         self._compiled = False
         self._use_2stream_s2 = False
         if use_compile and hasattr(torch, "compile"):
@@ -1148,7 +1149,19 @@ class HyperCNNScorer:
         cmin = cells["cmin"]
         dims = cells["dims"]
         if which == "s1":
-            bs, mod, pmode, use_graph = self.bs_s2, self.fc_fallback, 0, False
+            if self._compiled and not self._fc_fallback_compiled:
+                try:
+                    c_mode = "max-autotune-no-cudagraphs" if self._is_blackwell else "reduce-overhead"
+                    self.fc_fallback = torch.compile(self.fc_fallback, mode=c_mode)
+                    with torch.no_grad():
+                        for _ in range(2):
+                            if mark_step and not self._is_blackwell:
+                                torch.compiler.cudagraph_mark_step_begin()
+                            self.fc_fallback(self.vox24)
+                except Exception:
+                    pass
+                self._fc_fallback_compiled = True
+            bs, mod, pmode, use_graph = self.bs_s2, self.fc_fallback, 0, (mark_step and not self._is_blackwell)
         elif which == "s2a":
             bs, mod, pmode, use_graph = self.bs_s2, self.td0_c, 1, mark_step
         else:
