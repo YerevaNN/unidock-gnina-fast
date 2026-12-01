@@ -56,6 +56,7 @@ _CSRC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "csrc")
 _CUDA_LIB_CACHE: dict[str, ctypes.CDLL] = {}
 _HYPER_CUDA_LIB_CACHE: dict[str, ctypes.CDLL] = {}
 _OMP_LIB_CACHE: ctypes.CDLL | None = None
+_CNN_SCORER_CACHE: dict[tuple, object] = {}
 
 
 class LigandDescProd(ctypes.Structure):
@@ -1075,18 +1076,34 @@ class HyperCNNScorer:
 
         mark_step = self._compiled and hasattr(torch.compiler, "cudagraph_mark_step_begin")
 
-        # Stage 1: TC-Crop S=16 Static-Receptor fast path for Bucket 0 (<=40 atoms); exact Pool24 fallback for Bucket 1/2
+        # Stage 1: TC-Crop S=16 Static-Receptor fast path for compact Bucket-0 poses (<=7.5A half-span);
+        # exact Pool24 fallback for extended poses (>7.5A), Bucket 1/2, or small batches (<16 ligands).
         if which == "s1" and bucket_id == 0 and self._rec_static is not None:
+            valid_a = packed["lig_hch_g"].view(-1, heavy_xyz_g.shape[1])[ligs_g.long()] >= 0
+            ext_r = ((heavy_xyz_g[slots_g.long()] - centers_g[slots_g.long(), None, :]).abs() * valid_a[:, :, None]).amax(dim=(1, 2))
+            is_ext = ext_r > 7.5
+            has_ext = bool(is_ext.any().item())
+            if has_ext:
+                idx_cmp = torch.nonzero(~is_ext, as_tuple=False).squeeze(1)
+                idx_ext = torch.nonzero(is_ext, as_tuple=False).squeeze(1)
+                sl_run = slots_g[idx_cmp]
+                lg_run = ligs_g[idx_cmp]
+                N_run = int(sl_run.shape[0])
+            else:
+                sl_run = slots_g
+                lg_run = ligs_g
+                N_run = N
+
             rec_c1_8, rec_pool1_64, g_ox, g_oy, g_oz, nx, ny, nz, nx2, ny2, nz2 = self._rec_static
             bs = self.bs_s1
-            ps = torch.empty(N, dtype=torch.float32, device="cuda")
-            af = torch.empty(N, dtype=torch.float32, device="cuda")
+            ps_run = torch.empty(N_run, dtype=torch.float32, device="cuda")
+            af_run = torch.empty(N_run, dtype=torch.float32, device="cuda")
             with torch.no_grad():
-                for i0 in range(0, N, bs):
-                    i1 = min(i0 + bs, N)
+                for i0 in range(0, N_run, bs):
+                    i1 = min(i0 + bs, N_run)
                     nb = i1 - i0
-                    sl = slots_g[i0:i1] if nb == bs else torch.cat([slots_g[i0:i1], slots_g[i0:i0 + 1].expand(bs - nb)])
-                    lg = ligs_g[i0:i1] if nb == bs else torch.cat([ligs_g[i0:i1], ligs_g[i0:i0 + 1].expand(bs - nb)])
+                    sl = sl_run[i0:i1] if nb == bs else torch.cat([sl_run[i0:i1], sl_run[i0:i0 + 1].expand(bs - nb)])
+                    lg = lg_run[i0:i1] if nb == bs else torch.cat([lg_run[i0:i1], lg_run[i0:i0 + 1].expand(bs - nb)])
                     self.h_lib.launch_vox_lig_crop(
                         0, 0, bs, g_ox, g_oy, g_oz,
                         heavy_xyz_g.data_ptr(), sl.data_ptr(), lg.data_ptr(),
@@ -1106,8 +1123,25 @@ class HyperCNNScorer:
                     if mark_step:
                         torch.compiler.cudagraph_mark_step_begin()
                     p, a = self.tail_c(self.out_12)
-                    ps[i0:i1] = p[:nb]
-                    af[i0:i1] = a[:nb]
+                    ps_run[i0:i1] = p[:nb]
+                    af_run[i0:i1] = a[:nb]
+            if not has_ext:
+                return ps_run, af_run
+
+            # Score extended (>7.5A) poses with exact Pool24 fallback and merge
+            ps = torch.empty(N, dtype=torch.float32, device="cuda")
+            af = torch.empty(N, dtype=torch.float32, device="cuda")
+            if N_run > 0:
+                ps[idx_cmp] = ps_run
+                af[idx_cmp] = af_run
+            saved_rec = self._rec_static
+            self._rec_static = None
+            try:
+                pe, ae = self.score_model(bucket_id, cells, packed, heavy_xyz_g, centers_g, slots_g[idx_ext], ligs_g[idx_ext], "s1")
+            finally:
+                self._rec_static = saved_rec
+            ps[idx_ext] = pe
+            af[idx_ext] = ae
             return ps, af
 
         # Exact Pool24 path: Stage-2a/2b (AddmmTransposedDense13, bit-exact) or Bucket 1/2 Stage-1 fallback
@@ -1358,8 +1392,8 @@ def dock_and_score_fastvina(
     spacing: float = 0.375,
     use_hyper: bool = False,
     mid_step: int = 12,
-    prune_margin: float = 3.5,
-    mid_step2: int = 0,
+    prune_margin: float = -3.5,
+    mid_step2: int = 8,
     prune_margin2: float = 0.0,
     score_agg: str = "top1",
     quiet: bool = False,
@@ -1403,34 +1437,22 @@ def dock_and_score_fastvina(
     del lut_g, v_xyz_g, v_xs_g
 
     cav_g = None
+    mkey = os.path.abspath(models_dir) if models_dir else ""
+    skey = ("hyper" if use_hyper else "turbo", mkey, int(torch.cuda.current_device()))
+    cnn = _CNN_SCORER_CACHE.get(skey)
+    if cnn is None:
+        if use_hyper:
+            cnn = HyperCNNScorer(c_lib, h_lib, models_dir=models_dir)
+        else:
+            cnn = CompiledPool24CNNScorer(c_lib, models_dir=models_dir, bs_s1=256, bs_s2a=128, bs_s2b=128)
+        _CNN_SCORER_CACHE[skey] = cnn
     if use_hyper:
-        torch.cuda.synchronize()
-        ch = g32[0].cpu().numpy()
-        ch_in = ch.copy()
-        if ni > 6 and nj > 6 and nk > 6:
-            ch_in[:3, :, :] = 1e6
-            ch_in[-3:, :, :] = 1e6
-            ch_in[:, :3, :] = 1e6
-            ch_in[:, -3:, :] = 1e6
-            ch_in[:, :, :3] = 1e6
-            ch_in[:, :, -3:] = 1e6
-        valid = np.argwhere(ch_in < 0.0)
-        if len(valid) < 32:
-            valid = np.argwhere(ch_in < 1.0)
-        if len(valid) > 0:
-            vals = ch_in[valid[:, 0], valid[:, 1], valid[:, 2]]
-            w = np.exp(-(vals - vals.min()) / 0.05)
-            w_sum = float(w.sum())
-            if w_sum > 0.0 and np.isfinite(w_sum):
-                w /= w_sum
-                sel = np.random.default_rng(12345).choice(len(valid), size=16384, replace=True, p=w)
-                idx = valid[sel]
-                pts = np.stack([ix + idx[:, 0] * spacing, iy + idx[:, 1] * spacing, iz + idx[:, 2] * spacing], axis=1)
-                cav_g = torch.from_numpy(np.ascontiguousarray(pts, dtype=np.float32)).cuda()
-        cnn = HyperCNNScorer(c_lib, h_lib, models_dir=models_dir)
-        cnn.precompute_receptor(c_xyz, c_ch, c_rad, center, size)
-    else:
-        cnn = CompiledPool24CNNScorer(c_lib, models_dir=models_dir, bs_s1=256, bs_s2a=128, bs_s2b=128)
+        # Static-receptor TC-Crop S=16 precompute (~0.4-0.6s) only amortizes over multi-ligand batches;
+        # for small batches (<16 ligands, e.g. single-ligand redocking) skip it and use exact Pool24 directly!
+        if len(lig_ids) >= 16:
+            cnn.precompute_receptor(c_xyz, c_ch, c_rad, center, size)
+        else:
+            cnn._rec_static = None
     torch.cuda.synchronize()
     init_s = time.perf_counter() - t_init0
 
@@ -1512,67 +1534,51 @@ def dock_and_score_fastvina(
 
                 torch.cuda.synchronize()
                 td0 = time.perf_counter()
-                if use_hyper:
+                if use_hyper and bid == 0:
                     gq = torch.empty(n_lig, dtype=torch.int32, device="cuda")
-                    gb = torch.empty(n_lig, dtype=torch.int32, device="cuda")
+                    gb = torch.empty(n_lig * 9, dtype=torch.int32, device="cuda")
                     cav_ptr = cav_g.data_ptr() if cav_g is not None else 0
-                    cav_len = int(len(cav_g)) if cav_g is not None else 0
-                    if bid == 0:
-                        na_np = packed["na_np"]
-                        np_np = packed["np_np"]
-                        m_xxs = (na_np <= 28) & (np_np <= 256)
-                        m_xs = (~m_xxs) & (na_np <= 32) & (np_np <= 300)
-                        m_s = (~m_xxs) & (~m_xs)
-                        gq.zero_()
-                        gb.fill_(0x70707070)
-                        main_s = torch.cuda.current_stream()
-                        ev_ready = torch.cuda.Event()
-                        ev_ready.record(main_s)
-                        _sub_keep = []
-                        _sub_streams = []
-                        # Exact 256 concurrent threads/ligand (matches v0.3.0 accuracy & avoids idle warps in hyper-1x!)
-                        # Launch XXS/XS/S concurrently on separate streams so small XS/S subsets overlap with XXS!
-                        for sub_mode, mask, bpl_sub in ((0, m_xxs, 2), (1, m_xs, 4), (2, m_s, 4)):
-                            idxs = np.flatnonzero(mask).astype(np.int32)
-                            if len(idxs) == 0:
-                                continue
-                            s_cur = torch.cuda.Stream()
-                            s_cur.wait_event(ev_ready)
-                            with torch.cuda.stream(s_cur):
-                                sub_g = torch.from_numpy(idxs).cuda(non_blocking=True)
-                                _sub_keep.append(sub_g)
-                                h_lib.launch_v030_midprune_mc_sub(
-                                    sub_mode, bpl_sub, g32.data_ptr(), ni, nj, nk, ix, iy, iz, float(spacing), 1e6,
-                                    packed["descs_g"].data_ptr(), packed["lxyz_g"].data_ptr(), packed["xs_g"].data_ptr(),
-                                    packed["par_g"].data_ptr(), packed["ab_g"].data_ptr(), packed["ae_g"].data_ptr(),
-                                    packed["ro_g"].data_ptr(), packed["ra_g"].data_ptr(), packed["pairs_g"].data_ptr(),
-                                    n_lig, sub_g.data_ptr(), int(len(idxs)), 0,
-                                    chains_total, search_depth, 1.5, 5.5,
-                                    int(mid_step), float(prune_margin), int(mid_step2), float(prune_margin2),
-                                    int(seed) + ch_idx * 100003,
-                                    float(center[0]), float(center[1]), float(center[2]),
-                                    float(size[0]), float(size[1]), float(size[2]),
-                                    cav_ptr, cav_len,
-                                    gq.data_ptr(), gb.data_ptr(), cand_e.data_ptr(), cand_c.data_ptr(),
-                                    s_cur.cuda_stream,
-                                )
-                            _sub_streams.append(s_cur)
-                        for s_cur in _sub_streams:
-                            main_s.wait_stream(s_cur)
-                    else:
-                        h_lib.launch_v030_midprune_mc(
-                            bid, 4, g32.data_ptr(), ni, nj, nk, ix, iy, iz, float(spacing), 1e6,
-                            packed["descs_g"].data_ptr(), packed["lxyz_g"].data_ptr(), packed["xs_g"].data_ptr(),
-                            packed["par_g"].data_ptr(), packed["ab_g"].data_ptr(), packed["ae_g"].data_ptr(),
-                            packed["ro_g"].data_ptr(), packed["ra_g"].data_ptr(), packed["pairs_g"].data_ptr(),
-                            n_lig, chains_total, search_depth, 1.5, 5.5,
-                            int(mid_step), float(prune_margin), int(mid_step2), float(prune_margin2),
-                            int(seed) + ch_idx * 100003,
-                            float(center[0]), float(center[1]), float(center[2]),
-                            float(size[0]), float(size[1]), float(size[2]),
-                            cav_ptr, cav_len,
-                            gq.data_ptr(), gb.data_ptr(), cand_e.data_ptr(), cand_c.data_ptr(),
-                        )
+                    cav_len = int(cav_g.shape[0]) if cav_g is not None else 0
+                    na_np = packed["na_np"]
+                    np_np = packed["np_np"]
+                    m_xxs = (na_np <= 28) & (np_np <= 256)
+                    m_xs = (~m_xxs) & (na_np <= 32) & (np_np <= 300)
+                    m_s = (~m_xxs) & (~m_xs)
+                    gq.zero_()
+                    gb.fill_(0x70707070)
+                    main_s = torch.cuda.current_stream()
+                    ev_ready = torch.cuda.Event()
+                    ev_ready.record(main_s)
+                    _sub_keep = []
+                    _sub_streams = []
+                    # Exact 256 concurrent threads/ligand on concurrent XXS/XS/S streams
+                    for sub_mode, mask, bpl_sub in ((0, m_xxs, 2), (1, m_xs, 4), (2, m_s, 4)):
+                        idxs = np.flatnonzero(mask).astype(np.int32)
+                        if len(idxs) == 0:
+                            continue
+                        s_cur = torch.cuda.Stream()
+                        s_cur.wait_event(ev_ready)
+                        with torch.cuda.stream(s_cur):
+                            sub_g = torch.from_numpy(idxs).cuda(non_blocking=True)
+                            _sub_keep.append(sub_g)
+                            h_lib.launch_v030_midprune_mc_sub(
+                                sub_mode, bpl_sub, g32.data_ptr(), ni, nj, nk, ix, iy, iz, float(spacing), 1e6,
+                                packed["descs_g"].data_ptr(), packed["lxyz_g"].data_ptr(), packed["xs_g"].data_ptr(),
+                                packed["par_g"].data_ptr(), packed["ab_g"].data_ptr(), packed["ae_g"].data_ptr(),
+                                packed["ro_g"].data_ptr(), packed["ra_g"].data_ptr(), packed["pairs_g"].data_ptr(),
+                                n_lig, sub_g.data_ptr(), int(len(idxs)), 0,
+                                chains_total, search_depth, 1.5, 5.5,
+                                int(mid_step), float(prune_margin), int(mid_step2), float(prune_margin2),
+                                int(seed) + ch_idx * 100003,
+                                float(center[0]), float(center[1]), float(center[2]),
+                                float(size[0]), float(size[1]), float(size[2]),
+                                cav_ptr, cav_len,
+                                gq.data_ptr(), gb.data_ptr(), cand_e.data_ptr(), cand_c.data_ptr(),
+                                s_cur.cuda_stream,
+                            )
+                        _sub_streams.append(s_cur)
+                    for s_cur in _sub_streams:
+                        main_s.wait_stream(s_cur)
                 else:
                     c_lib.launch_fast_vina_mc_prod(
                         bid, g32.data_ptr(), ni, nj, nk, ix, iy, iz, float(spacing), 1e6,

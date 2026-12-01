@@ -177,7 +177,11 @@ def test_hyper_modes_and_transposed_dense13():
     assert "hyper" in MODE_PRESETS and MODE_PRESETS["hyper"]["use_hyper"] is True
     assert "hyper-1x" in MODE_PRESETS and MODE_PRESETS["hyper-1x"]["use_hyper"] is True
     assert MODE_PRESETS["hyper"]["n_seeds"] == 2
+    assert MODE_PRESETS["hyper"]["chains_per_seed"] == 384
+    assert MODE_PRESETS["hyper"]["prune_margin"] == -3.5
+    assert MODE_PRESETS["hyper"]["mid_step2"] == 8
     assert MODE_PRESETS["hyper-1x"]["n_seeds"] == 1
+    assert MODE_PRESETS["hyper-1x"]["chains_per_seed"] == 384
 
     if torch.cuda.is_available():
         models_dir = os.environ.get("GNINA_MODELS_DIR")

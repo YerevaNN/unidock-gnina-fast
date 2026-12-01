@@ -26,13 +26,13 @@ from .pdbqt_io import (
 )
 
 MODE_PRESETS: dict[str, dict] = {
-    # Recommended flagship (v0.3.0): HyperVinaCUDA (float-SMEM + Boltzmann pocket init + mid-chain exact-polish pruning)
-    # + Static-Receptor TC-Crop S=16 Crossdock + Bit-Exact Zero-Cat AddmmTransposedDense13 (~350 mol/s on H100, ~0.80h / 1M)
+    # Recommended flagship (v0.3.2): HyperVinaCUDA (uniform init + smart immediate exact polish + 8-octant spatial pruning on Bucket 0,
+    # exact FastVinaCUDA on Bucket 1/2) + radius-aware Static-Receptor TC-Crop S=16 + Bit-Exact Dense13 (matches/beats turbo on redocking & VS)
     "hyper": {
         "backend": "fastvina_cuda",
         "use_hyper": True,
         "n_seeds": 2,
-        "chains_per_seed": 320,
+        "chains_per_seed": 384,
         "search_depth": 40,
         "num_modes": 40,
         "min_rmsd": 1.5,
@@ -40,17 +40,17 @@ MODE_PRESETS: dict[str, dict] = {
         "cascade_k1": 8,
         "cascade_k2": 2,
         "mid_step": 12,
-        "prune_margin": 3.5,
-        "mid_step2": 0,
+        "prune_margin": -3.5,
+        "mid_step2": 8,
         "prune_margin2": 0.0,
         "score_agg": "top1",
     },
-    # Ultra-fast single-seed virtual screening (~665 mol/s on H100, ~0.42h / 1M dockings)
+    # Ultra-fast single-seed virtual screening (matches turbo-1x accuracy at ~2x speed)
     "hyper-1x": {
         "backend": "fastvina_cuda",
         "use_hyper": True,
         "n_seeds": 1,
-        "chains_per_seed": 320,
+        "chains_per_seed": 384,
         "search_depth": 40,
         "num_modes": 40,
         "min_rmsd": 1.5,
@@ -58,8 +58,8 @@ MODE_PRESETS: dict[str, dict] = {
         "cascade_k1": 6,
         "cascade_k2": 2,
         "mid_step": 12,
-        "prune_margin": 3.5,
-        "mid_step2": 0,
+        "prune_margin": -3.5,
+        "mid_step2": 8,
         "prune_margin2": 0.0,
         "score_agg": "mean2",
     },

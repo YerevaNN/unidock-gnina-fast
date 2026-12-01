@@ -212,7 +212,7 @@ __global__ void v030_midprune_mc_kernel(
 
     float l_coords[USE_SMEM_COORDS ? 1 : MAX_A][3];
     float r_orig[MAX_R][3], r_axis[MAX_R][3], r_quat[MAX_R][4], p_node[MAX_R][3], o_node[MAX_R][3];
-    float cur_conf[7+MAX_T], best_conf[7+MAX_T], best_exp_conf[7+MAX_T], x[7+MAX_T], x_orig[7+MAX_T], x_eval[7+MAX_T];
+    float cur_conf[7+MAX_T], best_conf[7+MAX_T], x[7+MAX_T], x_orig[7+MAX_T], x_eval[7+MAX_T];
     float g[6+MAX_T], g_eval[6+MAX_T], p_dir[6+MAX_T];
     float l_s[LBFGS_M][6+MAX_T], l_y[LBFGS_M][6+MAX_T], l_rho[LBFGS_M];
     int l_cnt = 0, l_head = 0; float l_gamma = 1.0f;
@@ -245,8 +245,7 @@ __global__ void v030_midprune_mc_kernel(
     int state = (chain_local >= 0) ? 0 : 2;
     int mc_step=0, bfgs_step=0, ls_tr=0, phase=0;
     float v_intra=10.0f, v_grid=v_grid_exp, f_orig=1e30f, f0=1e30f, f0_raw=1e30f, f_orig_raw=1e30f;
-    float pg=0.0f, alpha=1.0f, cur_e=1e30f, best_e=1e30f, best_exp_e=1e30f;
-    bool has_pending_exp = false;
+    float pg=0.0f, alpha=1.0f, cur_e=1e30f, best_e=1e30f;
 
     auto init_new_chain = [&](int cloc) {
         size_t gchain = seed_lig * (size_t)chains_per_lig + (size_t)cloc;
@@ -264,10 +263,10 @@ __global__ void v030_midprune_mc_kernel(
         float4 qn = curand_normal4(&rng);
         cur_conf[3]=qn.x; cur_conf[4]=qn.y; cur_conf[5]=qn.z; cur_conf[6]=qn.w; quat_norm(&cur_conf[3]);
         for (int t = 0; t < nt; ++t) cur_conf[7+t] = (curand_uniform(&rng) - 0.5f) * 2.0f * M_PI_F;
-        for (int i = 0; i < 7 + nt; ++i) { best_conf[i] = cur_conf[i]; best_exp_conf[i] = cur_conf[i]; }
+        for (int i = 0; i < 7 + nt; ++i) best_conf[i] = cur_conf[i];
         mc_step=0; bfgs_step=0; ls_tr=0; phase=0; state=0;
         v_intra=10.0f; v_grid=v_grid_exp; f_orig=1e30f; f0=1e30f; f0_raw=1e30f; f_orig_raw=1e30f;
-        pg=0.0f; alpha=1.0f; cur_e=1e30f; best_e=1e30f; best_exp_e=1e30f; has_pending_exp=false;
+        pg=0.0f; alpha=1.0f; cur_e=1e30f; best_e=1e30f;
         mutate_into_x();
         for (int i = 0; i < 7 + nt; ++i) x_eval[i] = x[i];
     };
@@ -440,39 +439,69 @@ __global__ void v030_midprune_mc_kernel(
                 if (!(f0 <= f_orig)) { f0 = f_orig; f0_raw = f_orig_raw; for (int i = 0; i < 7 + nt; ++i) x[i] = x_orig[i]; }
                 bool step_finished = false;
                 bool pruned_now = false;
+                auto should_prune = [&](float margin) -> bool {
+                    if (margin == 0.0f) return false;
+                    const int base9 = lig_idx * 9;
+                    const float gb = ordered_int_to_float(g_lig_best_ord[base9 + 8]);
+                    if (margin > 0.0f) {
+                        return (best_e > gb + margin);
+                    } else {
+                        const float m = -margin;
+                        const int oct = ((best_conf[0] > box_cx) ? 4 : 0) |
+                                        ((best_conf[1] > box_cy) ? 2 : 0) |
+                                        ((best_conf[2] > box_cz) ? 1 : 0);
+                        const float ob = ordered_int_to_float(g_lig_best_ord[base9 + oct]);
+                        return (best_e > ob + m) || (best_e > gb + m * 2.0f);
+                    }
+                };
                 if (phase == 0) {
+                    const int pol_start = (mid_step2 > 0 && prune_margin2 == 0.0f) ? mid_step2 : 0;
                     bool accepted = (mc_step == 0) || (f0 < cur_e) || (curand_uniform(&rng) < __expf((cur_e - f0) / 1.2f));
+                    bool trig_pol = false;
                     if (accepted) {
-                        cur_e = f0; for (int i = 0; i < 7 + nt; ++i) cur_conf[i] = x[i];
-                        if (f0 < best_exp_e) {
-                            best_exp_e = f0; for (int i = 0; i < 7 + nt; ++i) best_exp_conf[i] = x[i];
-                            has_pending_exp = true;
+                        cur_e = f0;
+                        for (int i = 0; i < 7 + nt; ++i) cur_conf[i] = x[i];
+                        if (pol_start == 0) {
+                            if (cur_e < best_e && (mc_step == 0 || f0_raw < best_e + 25.0f)) trig_pol = true;
+                        } else if (mc_step >= pol_start) {
+                            if (cur_e < best_e && (best_e > 1e20f || f0_raw < best_e + 25.0f)) trig_pol = true;
                         }
                     }
-                    bool at_mid1 = (mid_step > 0 && mc_step + 1 == mid_step);
-                    bool at_mid2 = (mid_step2 > 0 && mc_step + 1 == mid_step2);
-                    bool at_end = (mc_step + 1 >= search_depth);
-                    if (has_pending_exp && (at_mid1 || at_mid2 || at_end)) {
+                    // Guarantee exact polish at pol_start, mid_step (before prune), and search_depth if unpolished
+                    if (!trig_pol && pol_start > 0) {
+                        bool at_ps = (mc_step == pol_start && best_e > 1e20f);
+                        bool at_m1 = (mid_step > 0 && mc_step + 1 == mid_step && (best_e > 1e20f || cur_e < best_e));
+                        bool at_end = (mc_step + 1 >= search_depth && (best_e > 1e20f || cur_e < best_e));
+                        if (at_ps || at_m1 || at_end) {
+                            trig_pol = true;
+                        }
+                    }
+                    if (trig_pol) {
                         phase = 1; v_intra = 1000.0f; v_grid = 1000.0f;
-                        for (int i = 0; i < 7 + nt; ++i) { x[i] = best_exp_conf[i]; x_eval[i] = best_exp_conf[i]; }
-                        has_pending_exp = false;
+                        for (int i = 0; i < 7 + nt; ++i) { x[i] = cur_conf[i]; x_eval[i] = cur_conf[i]; }
                         state = 0;
                     } else {
-                        if (at_mid1 && best_e > ordered_int_to_float(g_lig_best_ord[lig_idx]) + prune_margin) pruned_now = true;
-                        if (at_mid2 && best_e > ordered_int_to_float(g_lig_best_ord[lig_idx]) + prune_margin2) pruned_now = true;
+                        if (mid_step > 0 && mc_step + 1 == mid_step && should_prune(prune_margin)) pruned_now = true;
+                        if (mid_step2 > 0 && prune_margin2 != 0.0f && mc_step + 1 == mid_step2 && should_prune(prune_margin2)) pruned_now = true;
                         step_finished = true;
                     }
                 } else {
+                    cur_e = f0;
+                    for (int i = 0; i < 7 + nt; ++i) cur_conf[i] = x[i];
                     if (f0 < best_e) {
-                        best_e = f0; for (int i = 0; i < 7 + nt; ++i) best_conf[i] = x[i];
-                        atomicMinFloat(&g_lig_best_ord[lig_idx], best_e);
+                        best_e = f0;
+                        for (int i = 0; i < 7 + nt; ++i) best_conf[i] = x[i];
+                        if (mid_step > 0 || mid_step2 > 0) {
+                            const int base9 = lig_idx * 9;
+                            const int oct = ((best_conf[0] > box_cx) ? 4 : 0) |
+                                            ((best_conf[1] > box_cy) ? 2 : 0) |
+                                            ((best_conf[2] > box_cz) ? 1 : 0);
+                            atomicMinFloat(&g_lig_best_ord[base9 + oct], best_e);
+                            atomicMinFloat(&g_lig_best_ord[base9 + 8], best_e);
+                        }
                     }
-                    if (mid_step > 0 && mc_step + 1 == mid_step) {
-                        if (best_e > ordered_int_to_float(g_lig_best_ord[lig_idx]) + prune_margin) pruned_now = true;
-                    }
-                    if (mid_step2 > 0 && mc_step + 1 == mid_step2) {
-                        if (best_e > ordered_int_to_float(g_lig_best_ord[lig_idx]) + prune_margin2) pruned_now = true;
-                    }
+                    if (mid_step > 0 && mc_step + 1 == mid_step && should_prune(prune_margin)) pruned_now = true;
+                    if (mid_step2 > 0 && mc_step + 1 == mid_step2 && should_prune(prune_margin2)) pruned_now = true;
                     phase = 0; step_finished = true;
                 }
                 if (step_finished) {
@@ -857,7 +886,7 @@ void launch_v030_midprune_mc_sub(
     gd.dim_m1_x=(float)(ni-1); gd.dim_m1_y=(float)(nj-1); gd.dim_m1_z=(float)(nk-1); gd.slope=slope;
     if (do_reset) {
         cudaMemsetAsync(g_lig_next_chain, 0, n_ligands * sizeof(int), stream);
-        cudaMemsetAsync(g_lig_best_ord, 0x70, n_ligands * sizeof(int), stream);
+        cudaMemsetAsync(g_lig_best_ord, 0x70, n_ligands * 9 * sizeof(int), stream);
     }
     dim3 grid(n_subset, bpl);
     if (sub_mode == 0) {
@@ -890,14 +919,14 @@ void launch_v030_midprune_mc(
     gd.factor_inv_x=gd.factor_inv_y=gd.factor_inv_z=spacing;
     gd.dim_m1_x=(float)(ni-1); gd.dim_m1_y=(float)(nj-1); gd.dim_m1_z=(float)(nk-1); gd.slope=slope;
     cudaMemset(g_lig_next_chain, 0, n_ligands * sizeof(int));
-    cudaMemset(g_lig_best_ord, 0x70, n_ligands * sizeof(int));
+    cudaMemset(g_lig_best_ord, 0x70, n_ligands * 9 * sizeof(int));
     dim3 grid(n_ligands, bpl);
     if (bucket == 0) {
         v030_midprune_mc_kernel<40, 8, 9, 400, 40, 1><<<grid, 32>>>(gd, (const LigandDesc*)lig_descs, all_local_xyz, all_xs, all_rigid_parent, all_atom_begin, all_atom_end, all_rel_origin, all_rel_axis, (const IntraPair*)all_pairs, n_ligands, chains_per_lig, search_depth, v_grid_exp, exp_cut, mid_step, prune_margin, mid_step2, prune_margin2, base_seed, box_cx, box_cy, box_cz, box_sx, box_sy, box_sz, cavity_pts, n_cavity, g_lig_next_chain, g_lig_best_ord, out_energies, out_confs);
     } else if (bucket == 1) {
-        v030_midprune_mc_kernel<72, 18, 19, 1600, 160, 0><<<grid, 64>>>(gd, (const LigandDesc*)lig_descs, all_local_xyz, all_xs, all_rigid_parent, all_atom_begin, all_atom_end, all_rel_origin, all_rel_axis, (const IntraPair*)all_pairs, n_ligands, chains_per_lig, search_depth, v_grid_exp, exp_cut, mid_step, prune_margin, mid_step2, prune_margin2, base_seed, box_cx, box_cy, box_cz, box_sx, box_sy, box_sz, cavity_pts, n_cavity, g_lig_next_chain, g_lig_best_ord, out_energies, out_confs);
+        v030_midprune_mc_kernel<72, 18, 19, 1600, 180, 0><<<grid, 64>>>(gd, (const LigandDesc*)lig_descs, all_local_xyz, all_xs, all_rigid_parent, all_atom_begin, all_atom_end, all_rel_origin, all_rel_axis, (const IntraPair*)all_pairs, n_ligands, chains_per_lig, search_depth, v_grid_exp, exp_cut, mid_step, prune_margin, mid_step2, prune_margin2, base_seed, box_cx, box_cy, box_cz, box_sx, box_sy, box_sz, cavity_pts, n_cavity, g_lig_next_chain, g_lig_best_ord, out_energies, out_confs);
     } else {
-        v030_midprune_mc_kernel<128, 32, 33, 4096, 256, 0><<<grid, 64>>>(gd, (const LigandDesc*)lig_descs, all_local_xyz, all_xs, all_rigid_parent, all_atom_begin, all_atom_end, all_rel_origin, all_rel_axis, (const IntraPair*)all_pairs, n_ligands, chains_per_lig, search_depth, v_grid_exp, exp_cut, mid_step, prune_margin, mid_step2, prune_margin2, base_seed, box_cx, box_cy, box_cz, box_sx, box_sy, box_sz, cavity_pts, n_cavity, g_lig_next_chain, g_lig_best_ord, out_energies, out_confs);
+        v030_midprune_mc_kernel<128, 32, 33, 4096, 540, 0><<<grid, 64>>>(gd, (const LigandDesc*)lig_descs, all_local_xyz, all_xs, all_rigid_parent, all_atom_begin, all_atom_end, all_rel_origin, all_rel_axis, (const IntraPair*)all_pairs, n_ligands, chains_per_lig, search_depth, v_grid_exp, exp_cut, mid_step, prune_margin, mid_step2, prune_margin2, base_seed, box_cx, box_cy, box_cz, box_sx, box_sy, box_sz, cavity_pts, n_cavity, g_lig_next_chain, g_lig_best_ord, out_energies, out_confs);
     }
 }
 
