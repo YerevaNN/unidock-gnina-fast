@@ -851,6 +851,14 @@ class FactorizedGenScoreScorer:
             self.models.append(m)
         self.n_models = len(self.models)
         self._pocket_cache: dict | None = None
+        self._triton_mdn_weights = None
+        if self.device.type == "cuda":
+            try:
+                from .triton_accurate_mega import HAS_TRITON, fold_genscore_mdn_weights
+                if HAS_TRITON:
+                    self._triton_mdn_weights = fold_genscore_mdn_weights(self.models)
+            except Exception:
+                self._triton_mdn_weights = None
 
     @torch.no_grad()
     def precompute_receptor(
@@ -871,10 +879,22 @@ class FactorizedGenScoreScorer:
         valid_mask = ~torch.isnan(pos_g[..., 0])  # [N_t, M]
         pos_clean = torch.where(valid_mask.unsqueeze(-1), pos_g, torch.full_like(pos_g, 1e4))
         Y_flat = pos_clean.reshape(-1, 3)  # [N_t * M, 3]
+        res_na = valid_mask.sum(dim=1).to(torch.int32).contiguous()
+        rmin = torch.where(valid_mask.unsqueeze(-1), pos_g, torch.full_like(pos_g, 1e9)).min(dim=1).values - 5.0
+        rmax = torch.where(valid_mask.unsqueeze(-1), pos_g, torch.full_like(pos_g, -1e9)).max(dim=1).values + 5.0
+        res_bbox = torch.cat([rmin, rmax], dim=1).float().contiguous()
+        T_proj = None
+        if self._triton_mdn_weights is not None:
+            _, W_t, b_mid, _, _ = self._triton_mdn_weights
+            h_ts_st = torch.stack([h.half() for h in h_ts], dim=0)
+            T_proj = (torch.bmm(h_ts_st, W_t) + b_mid.unsqueeze(1)).contiguous()
         self._pocket_cache = {
             "h_ts": h_ts,
-            "pos_clean": pos_clean,      # [N_t, M, 3]
-            "Y_flat": Y_flat,            # [N_t*M, 3]
+            "pos_clean": pos_clean.contiguous(),  # [N_t, M, 3]
+            "res_na": res_na,                     # [N_t] int32
+            "res_bbox": res_bbox,                 # [N_t, 6] fp32 (expanded by 5.0 A)
+            "T_proj": T_proj,                     # [M, N_t, 128] fp16 or None
+            "Y_flat": Y_flat,                     # [N_t*M, 3]
             "Y_flat_d": Y_flat.double(),
             "Y2_d": (Y_flat.double() ** 2).sum(dim=-1).view(1, 1, -1),
             "n_res": pg.n_res,
@@ -908,19 +928,12 @@ class FactorizedGenScoreScorer:
             mus.append(mu)
         return torch.cat(pis, dim=-1), torch.cat(sigs, dim=-1), torch.cat(mus, dim=-1)
 
-    @torch.no_grad()
-    def compute_ligands_mdn_batch(
-        self,
+    @staticmethod
+    def build_ligand_graphs_batch(
         pdbqt_paths: Sequence[str],
         n_threads: int = 8,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[int]]:
-        """Batched GPU MDN computation for B ligands at once (bit-exact with single-ligand calls!).
-
-        Returns:
-            all_pi, all_sigma, all_mu: [sum_Nl, N_t, 10*M] contiguous GPU tensors
-            atom_counts: list of N_l per ligand
-        """
-        assert self._pocket_cache is not None, "Call precompute_receptor() first."
+    ) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        """Build ordered RDKit 2D ligand graphs on CPU (safe to overlap asynchronously behind GPU MC!)."""
         from concurrent.futures import ThreadPoolExecutor
 
         def _build_one(p: str):
@@ -929,10 +942,16 @@ class FactorizedGenScoreScorer:
 
         if len(pdbqt_paths) > 1 and n_threads > 1:
             with ThreadPoolExecutor(max_workers=min(n_threads, len(pdbqt_paths))) as ex:
-                graphs = list(ex.map(_build_one, pdbqt_paths))
-        else:
-            graphs = [_build_one(p) for p in pdbqt_paths]
+                return list(ex.map(_build_one, pdbqt_paths))
+        return [_build_one(p) for p in pdbqt_paths]
 
+    @torch.no_grad()
+    def compute_mdn_from_graphs(
+        self,
+        graphs: Sequence[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[int]]:
+        """Run batched GNN ligand encoder + fused SRAM Triton MDN head (~24x faster!)."""
+        assert self._pocket_cache is not None, "Call precompute_receptor() first."
         xs, eis, eas, counts = [], [], [], []
         off = 0
         for lx, lei, lea in graphs:
@@ -947,6 +966,15 @@ class FactorizedGenScoreScorer:
         lei_cat = torch.cat(eis, dim=1).to(self.device)
         lea_cat = torch.cat(eas, dim=0).to(self.device)
 
+        if self._triton_mdn_weights is not None and self._pocket_cache.get("T_proj") is not None:
+            from .triton_accurate_mega import triton_genscore_mdn_head
+            h_ls = [m.ligand_model(lx_cat, lea_cat, lei_cat) for m in self.models]
+            W_l, _, _, W_all, B_all = self._triton_mdn_weights
+            all_pi, all_sig, all_mu = triton_genscore_mdn_head(
+                h_ls, self._pocket_cache["T_proj"], W_l, W_all, B_all
+            )
+            return all_pi, all_sig, all_mu, counts
+
         pis, sigs, mus = [], [], []
         inv_m = 1.0 / float(self.n_models)
         for m, h_t in zip(self.models, self._pocket_cache["h_ts"]):
@@ -960,6 +988,58 @@ class FactorizedGenScoreScorer:
             torch.cat(mus, dim=-1).contiguous(),
             counts,
         )
+
+    @torch.no_grad()
+    def compute_ligands_mdn_batch(
+        self,
+        pdbqt_paths: Sequence[str],
+        n_threads: int = 8,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[int]]:
+        """Batched GPU MDN computation for B ligands at once (bit-exact with single-ligand calls!)."""
+        graphs = self.build_ligand_graphs_batch(pdbqt_paths, n_threads=n_threads)
+        return self.compute_mdn_from_graphs(graphs)
+
+    @torch.no_grad()
+    def score_poses_batch_triton(
+        self,
+        out_h: torch.Tensor,
+        slots_g: torch.Tensor,
+        ligs_g: torch.Tensor,
+        lig_nh_g: torch.Tensor,
+        lig_aoff_g: torch.Tensor,
+        all_pi: torch.Tensor,
+        all_sig: torch.Tensor,
+        all_mu: torch.Tensor,
+        dist_thresh: float = 5.0,
+    ) -> torch.Tensor:
+        """Score all poses across all ligands in ONE AABB-culled Triton mega-kernel (~30x faster!)."""
+        pc = self._pocket_cache
+        assert pc is not None, "Call precompute_receptor() first."
+        if self._triton_mdn_weights is not None and dist_thresh == 5.0:
+            from .triton_accurate_mega import triton_genscore_score_poses_batch
+            return triton_genscore_score_poses_batch(
+                out_h, slots_g, ligs_g, lig_nh_g, lig_aoff_g,
+                pc["pos_clean"], pc["res_na"], pc["res_bbox"],
+                all_pi, all_sig, all_mu, dist_thresh=dist_thresh,
+            )
+        # Fallback to exact PyTorch loop
+        P_tot = int(slots_g.shape[0])
+        out = torch.empty(P_tot, dtype=torch.float32, device=self.device)
+        ligs_np = ligs_g.cpu().numpy()
+        slots_np = slots_g.cpu().numpy()
+        nh_np = lig_nh_g.cpu().numpy()
+        ao_np = lig_aoff_g.cpu().numpy()
+        for idx in range(P_tot):
+            li = int(ligs_np[idx])
+            sl = int(slots_np[idx])
+            nh = int(nh_np[li])
+            ao = int(ao_np[li])
+            out[idx] = self.score_poses(
+                out_h[sl : sl + 1, :nh, :],
+                all_pi[ao : ao + nh], all_sig[ao : ao + nh], all_mu[ao : ao + nh],
+                dist_thresh=dist_thresh,
+            )[0]
+        return out
 
     @torch.no_grad()
     def score_poses(

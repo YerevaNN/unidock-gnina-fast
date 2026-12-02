@@ -23,6 +23,7 @@ import csv
 import ctypes
 import os
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 import time
 from typing import Sequence
 
@@ -49,6 +50,7 @@ from .models import get_cache_dir
 
 _ACC_CUDA_LIB_CACHE: dict[str, ctypes.CDLL] = {}
 _GENSCORE_SCORER_CACHE: dict[tuple, FactorizedGenScoreScorer] = {}
+_TRITON_DUAL_DENSE_CACHE: dict[tuple, object] = {}
 
 
 def get_accurate_vina_cuda_lib() -> ctypes.CDLL:
@@ -83,7 +85,7 @@ def get_accurate_vina_cuda_lib() -> ctypes.CDLL:
         tmp_so = f"{so_path}.{os.getpid()}.tmp"
         # Do NOT cap registers via --maxrregcount: LBFGS_M=8 runs ~2x faster without DRAM spills!
         cmd = [
-            nvcc, "-O3", "--use_fast_math", f"-arch={arch}",
+            nvcc, "-O3", "-std=c++17", "--use_fast_math", f"-arch={arch}",
             "-shared", "-Xcompiler", "-fPIC", "-o", tmp_so, cu_path,
         ]
         p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -116,6 +118,9 @@ def _bind_accurate_cuda_lib(so_path: str) -> ctypes.CDLL:
         ctypes.c_int, ctypes.c_uint64,
         ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
         ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    lib.launch_accurate_vina_mc_stream.argtypes = list(lib.launch_accurate_vina_mc.argtypes) + [
+        ctypes.c_int, ctypes.c_void_p,
     ]
     lib.launch_cluster_and_expand_accurate.argtypes = [
         ctypes.c_int,
@@ -162,6 +167,7 @@ def _score_gnina_3models(
     centers_g: torch.Tensor,
     slots_g: torch.Tensor,
     ligs_g: torch.Tensor,
+    triton_dual_dense=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Score poses with exact 3-model GNINA v1.3.3 ensemble.
     Uses unpadded exact Pool24 eager pass when N <= 80 (avoids 3x-256x padding waste on 1-lig & Stage-4),
@@ -206,8 +212,13 @@ def _score_gnina_3models(
         return ((s1 + s2a + s2b) / 3.0)[:n], ((a1 + a2a + a2b) / 3.0)[:n]
 
     s1, a1 = cnn.score_model(bid, cells, packed, heavy_xyz_g, centers_g, slots_g, ligs_g, "s1")
-    s2a, a2a = cnn.score_model(bid, cells, packed, heavy_xyz_g, centers_g, slots_g, ligs_g, "s2a")
-    s2b, a2b = cnn.score_model(bid, cells, packed, heavy_xyz_g, centers_g, slots_g, ligs_g, "s2b")
+    if triton_dual_dense is not None:
+        s2a, a2a, s2b, a2b = triton_dual_dense.score_both(
+            bid, cells, packed, heavy_xyz_g, centers_g, slots_g, ligs_g
+        )
+    else:
+        s2a, a2a = cnn.score_model(bid, cells, packed, heavy_xyz_g, centers_g, slots_g, ligs_g, "s2a")
+        s2b, a2b = cnn.score_model(bid, cells, packed, heavy_xyz_g, centers_g, slots_g, ligs_g, "s2b")
     return (s1 + s2a + s2b) / 3.0, (a1 + a2a + a2b) / 3.0
 
 
@@ -306,6 +317,23 @@ def dock_and_score_accurate(
     else:
         cnn._rec_static = None
 
+    triton_dual_dense = None
+    if len(lig_ids) >= 8:
+        tkey = (mkey, dev_idx, bool(use_compile), int(cnn.bs_s2))
+        triton_dual_dense = _TRITON_DUAL_DENSE_CACHE.get(tkey)
+        if triton_dual_dense is None:
+            try:
+                from .triton_accurate_mega import HAS_TRITON, TritonDualDense13Scorer
+                if HAS_TRITON:
+                    td0_raw = getattr(cnn.td0_c, "_orig_mod", cnn.td0_c)
+                    td1_raw = getattr(cnn.td1_c, "_orig_mod", cnn.td1_c)
+                    triton_dual_dense = TritonDualDense13Scorer(
+                        c_lib, td0_raw, td1_raw, bs=cnn.bs_s2, use_compile=use_compile
+                    )
+                    _TRITON_DUAL_DENSE_CACHE[tkey] = triton_dual_dense
+            except Exception:
+                triton_dual_dense = None
+
     gs_key = (os.path.abspath(genscore_models_dir) if genscore_models_dir else "", genscore_n_models, dev_idx)
     gs = _GENSCORE_SCORER_CACHE.get(gs_key)
     if gs is None:
@@ -344,230 +372,344 @@ def dock_and_score_accurate(
             chunk_rows: list[dict | None] = [None] * n_ch
             chunk_best_confs: dict[int, np.ndarray] = {}
 
-            for bid, packed in buckets.items():
-                max_a, max_t, _, _ = BUCKET_SPECS[bid]
-                n_lig = packed["n_lig"]
-                cps = chains_by_bucket[bid]
-                chains_tot = n_seeds * cps
-                base_d, dpr = depth_by_bucket[bid]
-
-                # ------------------------------------------------------------
-                # STAGE 1 + 2: AccurateVinaCUDA MC + GPU Pooled Clustering
-                # ------------------------------------------------------------
-                t_mc0 = time.perf_counter()
-                cand_e = torch.empty((n_lig, chains_tot), dtype=torch.float32, device="cuda")
-                cand_c = torch.empty((n_lig, chains_tot, 7 + max_t), dtype=torch.float32, device="cuda")
-                lig_next_chain = torch.empty(n_lig, dtype=torch.int32, device="cuda")
-                lig_best_ord = torch.empty(n_lig * 9, dtype=torch.int32, device="cuda")
-                a_lib.launch_accurate_vina_mc(
-                    bid, g32.data_ptr(), ni, nj, nk, ix, iy, iz, float(spacing), 1e6,
-                    packed["descs_g"].data_ptr(), packed["lxyz_g"].data_ptr(), packed["xs_g"].data_ptr(),
-                    packed["par_g"].data_ptr(), packed["ab_g"].data_ptr(), packed["ae_g"].data_ptr(),
-                    packed["ro_g"].data_ptr(), packed["ra_g"].data_ptr(), packed["pairs_g"].data_ptr(),
-                    n_lig, chains_tot, base_d, dpr, 0, 0, 10, 10.0, 25.0,
-                    1, 1.2, 1.2,
-                    int(pol_start), int(fast_exp),
-                    float(mid_frac1), float(prune_margin1), float(mid_frac2), float(prune_margin2),
-                    lig_next_chain.data_ptr(), lig_best_ord.data_ptr(),
-                    0, int(seed),
-                    cx, cy, cz, float(size[0]), float(size[1]), float(size[2]),
-                    cand_e.data_ptr(), cand_c.data_ptr(),
-                )
-
-                # GPU pooled cross-seed clustering (n_seed_groups=1, cands_per_group=chains_tot, no_clash=1!)
-                grp_cnt = torch.zeros(n_lig, dtype=torch.int32, device="cuda")
-                out_v = torch.empty(n_lig * num_modes, dtype=torch.float32, device="cuda")
-                out_ctr = torch.empty((n_lig * num_modes, 3), dtype=torch.float32, device="cuda")
-                out_h = torch.empty((n_lig * num_modes, max_a, 3), dtype=torch.float32, device="cuda")
-                out_cidx = torch.empty(n_lig * num_modes, dtype=torch.int32, device="cuda")
-                a_lib.launch_cluster_and_expand_accurate(
-                    bid, packed["descs_g"].data_ptr(), packed["lxyz_g"].data_ptr(),
-                    packed["par_g"].data_ptr(), packed["ab_g"].data_ptr(), packed["ae_g"].data_ptr(),
-                    packed["ro_g"].data_ptr(), packed["ra_g"].data_ptr(), packed["hidx_g"].data_ptr(),
-                    cand_e.data_ptr(), cand_c.data_ptr(),
-                    n_lig, 1, chains_tot, num_modes, float(min_rmsd_by_bucket[bid]), float(energy_range), 1,
-                    grp_cnt.data_ptr(), out_v.data_ptr(), out_ctr.data_ptr(), out_h.data_ptr(),
-                    out_cidx.data_ptr(), 0,
-                )
-                torch.cuda.synchronize()
-                tot_mc_s += time.perf_counter() - t_mc0
-
-                # ------------------------------------------------------------
-                # STAGE 3: Batched HyperCNN (3-model exact) + Batched GenScore
-                # ------------------------------------------------------------
-                t_sc0 = time.perf_counter()
-                cnts_np = grp_cnt.cpu().numpy()
-                total_modes = int(cnts_np.sum())
-                if total_modes == 0:
-                    for orig_i in packed["orig_idx"]:
-                        chunk_rows[orig_i] = {
-                            "cnn_vs": None, "cnn_score": None, "cnn_affinity": None,
-                            "genscore": None, "vina_affinity": None, "max_cnn_vs": None, "n_modes": 0,
-                        }
-                    continue
-
-                # Build flat index arrays for ALL valid modes across ALL ligands in this bucket!
-                slots_list, ligs_list = [], []
-                pose_offs = [0]
-                for p_i in range(n_lig):
-                    cnt = int(cnts_np[p_i])
-                    if cnt > 0:
-                        base_s = p_i * num_modes
-                        slots_list.append(np.arange(base_s, base_s + cnt, dtype=np.int32))
-                        ligs_list.append(np.full(cnt, p_i, dtype=np.int32))
-                    pose_offs.append(pose_offs[-1] + cnt)
-                slots_g = torch.from_numpy(np.concatenate(slots_list)).cuda()
-                ligs_g = torch.from_numpy(np.concatenate(ligs_list)).cuda()
-
-                # Batched exact 3-model GNINA CNN scoring across ALL ligands in chunk!
-                gn_s_t, gn_a_t = _score_gnina_3models(cnn, bid, cells, packed, out_h, out_ctr, slots_g, ligs_g)
-                gn_s_all = gn_s_t.cpu().numpy()
-                gn_a_all = gn_a_t.cpu().numpy()
-                v_all_np = out_v[slots_g.long()].cpu().numpy()
-                cidx_all_np = out_cidx[slots_g.long()].cpu().numpy()
-
-                # Parallel CPU ligand graph build + single batched GPU GenScore MDN!
-                b_paths = [c_paths[orig_i] for orig_i in packed["orig_idx"]]
-                all_pi, all_sig, all_mu, nl_counts = gs.compute_ligands_mdn_batch(b_paths, n_threads=n_threads)
-                n_gauss = int(all_pi.shape[-1])
-                lig_nh_np = packed["lig_nh_g"].cpu().numpy()
-
-                # Score each ligand's clustered modes on GPU with precomputed MDN slices
-                gs_s_all = np.empty(total_modes, dtype=np.float32)
-                atom_off = 0
-                mdn_atom_offs = []
-                for p_i in range(n_lig):
-                    nl = nl_counts[p_i]
-                    mdn_atom_offs.append(atom_off)
-                    p0, p1 = pose_offs[p_i], pose_offs[p_i + 1]
-                    if p1 > p0:
-                        nh = int(lig_nh_np[p_i])
-                        # Slice poses [cnt, nh, 3] directly on GPU!
-                        base_s = p_i * num_modes
-                        poses_p = out_h[base_s : base_s + (p1 - p0), :nh, :]
-                        pi_i = all_pi[atom_off : atom_off + nl]
-                        sig_i = all_sig[atom_off : atom_off + nl]
-                        mu_i = all_mu[atom_off : atom_off + nl]
-                        gs_s_all[p0:p1] = gs.score_poses(poses_p, pi_i, sig_i, mu_i).cpu().numpy()
-                    atom_off += nl
-
-                # Select winning Top-1 pose per ligand via parameter-free consensus
-                win_p_idxs = []
-                win_cidxs = []
-                win_mdn_offs = []
-                win_meta = {}
-                for p_i, orig_i in enumerate(packed["orig_idx"]):
-                    p0, p1 = pose_offs[p_i], pose_offs[p_i + 1]
-                    if p1 == p0:
-                        chunk_rows[orig_i] = {
-                            "cnn_vs": None, "cnn_score": None, "cnn_affinity": None,
-                            "genscore": None, "vina_affinity": None, "max_cnn_vs": None, "n_modes": 0,
-                        }
-                        continue
-                    gn_s = gn_s_all[p0:p1]
-                    gn_a = gn_a_all[p0:p1]
-                    gs_s = gs_s_all[p0:p1]
-                    v_cl = v_all_np[p0:p1]
-                    ens = _zscore_np(gn_s) + _zscore_np(gs_s) + 0.5 * _zscore_np(-v_cl)
-                    best_k = int(np.argmax(ens))
-                    win_p_idxs.append(p_i)
-                    win_cidxs.append(int(cidx_all_np[p0 + best_k]))
-                    win_mdn_offs.append(mdn_atom_offs[p_i] * n_res_p * n_gauss)
-                    win_meta[p_i] = (
-                        orig_i,
-                        float(gn_s[best_k]), float(gn_a[best_k]),
-                        float(gs_s[best_k]), float(v_cl[best_k]),
-                        float(np.max(gn_s * gn_a)), int(p1 - p0),
+            # Pre-split Bucket 0 into concurrent 2-stream XXS (<=28a,<=6t,<=200p) || S when beneficial!
+            work_items: list[tuple[int, dict, torch.Tensor | None, torch.Tensor | None]] = []
+            # Background CPU executor to hide 100% of RDKit/obabel GenScore graph building behind GPU MC!
+            _gs_bg_pool = ThreadPoolExecutor(max_workers=1)
+            try:
+                for bid, packed in buckets.items():
+                    max_a, max_t, _, _ = BUCKET_SPECS[bid]
+                    n_lig = packed["n_lig"]
+                    cps = chains_by_bucket[bid]
+                    chains_tot = n_seeds * cps
+                    base_d, dpr = depth_by_bucket[bid]
+                    use_fast_split = (
+                        bid == 0
+                        and n_lig >= 16
+                        and mid_frac1 <= 0.0
+                        and mid_frac2 <= 0.0
+                        and fast_exp == 0
                     )
-                torch.cuda.synchronize()
-                tot_score_s += time.perf_counter() - t_sc0
-
-                # ------------------------------------------------------------
-                # STAGE 4: Fused Batched CUDA Torsion-Tree Top-1 Polish!
-                # ------------------------------------------------------------
-                n_win = len(win_p_idxs)
-                if n_win == 0:
-                    continue
-
-                cand_c_flat = cand_c.view(n_lig * chains_tot, 7 + max_t)
-                win_cidx_g = torch.tensor(win_cidxs, dtype=torch.long, device="cuda")
-                win_confs_g = cand_c_flat[win_cidx_g].contiguous()
-
-                if refine_top1:
-                    t_r0 = time.perf_counter()
-                    ref_confs_g = torch.empty_like(win_confs_g)
-                    ref_h_g = torch.empty((n_win, max_a, 3), dtype=torch.float32, device="cuda")
-                    ref_v_g = torch.empty(n_win, dtype=torch.float32, device="cuda")
-                    mdn_off_g = torch.tensor(win_mdn_offs, dtype=torch.int32, device="cuda")
-                    plig_g = torch.tensor(win_p_idxs, dtype=torch.int32, device="cuda")
-
-                    a_lib.launch_refine_genscore_vina_cuda(
-                        bid, g32.data_ptr(), ni, nj, nk, ix, iy, iz, float(spacing), 1e6,
-                        packed["descs_g"].data_ptr(), packed["lxyz_g"].data_ptr(), packed["xs_g"].data_ptr(),
-                        packed["par_g"].data_ptr(), packed["ab_g"].data_ptr(), packed["ae_g"].data_ptr(),
-                        packed["ro_g"].data_ptr(), packed["ra_g"].data_ptr(),
-                        packed["hidx_g"].data_ptr(), packed["pairs_g"].data_ptr(),
-                        packed["lig_hrad_g"].data_ptr(),
-                        rec_clash_xyz_g.data_ptr(), rec_clash_rad_g.data_ptr(), n_rec_clash,
-                        ppos_c.data_ptr(), n_res_p, max_res_a,
-                        all_pi.data_ptr(), all_sig.data_ptr(), all_mu.data_ptr(),
-                        mdn_off_g.data_ptr(), n_gauss, plig_g.data_ptr(),
-                        win_confs_g.data_ptr(), n_win,
-                        float(refine_lambda_vina), int(refine_steps), 0.06,
-                        2.0, 0.6, 0.8, 0.80, 50.0,
-                        ref_confs_g.data_ptr(), ref_h_g.data_ptr(), ref_v_g.data_ptr(),
-                    )
-
-                    # Re-score all refined Top-1 poses in ONE batched CNN call!
-                    ref_ctrs_g = torch.empty((n_win, 3), dtype=torch.float32, device="cuda")
-                    for wi, p_i in enumerate(win_p_idxs):
-                        nh = int(lig_nh_np[p_i])
-                        ref_ctrs_g[wi] = ref_h_g[wi, :nh, :].mean(dim=0)
-                    r_slots_g = torch.arange(n_win, dtype=torch.int32, device="cuda")
-                    r_gn_s_t, r_gn_a_t = _score_gnina_3models(cnn, bid, cells, packed, ref_h_g, ref_ctrs_g, r_slots_g, plig_g)
-                    r_gn_s_np = r_gn_s_t.cpu().numpy()
-                    r_gn_a_np = r_gn_a_t.cpu().numpy()
-                    r_v_np = ref_v_g.cpu().numpy()
-                    ref_confs_np = ref_confs_g.cpu().numpy()
-
-                    for wi, p_i in enumerate(win_p_idxs):
-                        orig_i, _, _, _, _, max_vs, n_m = win_meta[p_i]
-                        nh = int(lig_nh_np[p_i])
-                        ao = mdn_atom_offs[p_i]
-                        nl = nl_counts[p_i]
-                        r_gs = float(
-                            gs.score_poses(
-                                ref_h_g[wi : wi + 1, :nh, :],
-                                all_pi[ao : ao + nl], all_sig[ao : ao + nl], all_mu[ao : ao + nl],
-                            ).item()
+                    if use_fast_split:
+                        descs_np = packed["descs_g"].cpu().numpy().view(np.int32).reshape(-1, 10)
+                        xxs_mask = (
+                            (descs_np[:, 1] <= 28)
+                            & ((descs_np[:, 4] - 1) <= 6)
+                            & (descs_np[:, 6] <= 200)
                         )
-                        w_s, w_a = float(r_gn_s_np[wi]), float(r_gn_a_np[wi])
-                        chunk_rows[orig_i] = {
-                            "cnn_vs": w_s * w_a,
-                            "cnn_score": w_s,
-                            "cnn_affinity": w_a,
-                            "genscore": r_gs,
-                            "vina_affinity": float(r_v_np[wi]),
-                            "max_cnn_vs": max_vs,
-                            "n_modes": n_m,
-                        }
-                        chunk_best_confs[orig_i] = ref_confs_np[wi]
+                        n_xxs = int(xxs_mask.sum())
+                        n_non = n_lig - n_xxs
+                        if n_xxs >= 8 and n_non >= 8:
+                            orig_arr = packed["orig_idx"]
+                            xxs_orig = [orig_arr[i] for i in range(n_lig) if xxs_mask[i]]
+                            non_orig = [orig_arr[i] for i in range(n_lig) if not xxs_mask[i]]
+                            pk_non = parse_and_bucket_ligands_omp(
+                                p_lib, [c_paths[oi] for oi in non_orig], n_threads=n_threads
+                            )[0]
+                            pk_xxs = parse_and_bucket_ligands_omp(
+                                p_lib, [c_paths[oi] for oi in xxs_orig], n_threads=n_threads
+                            )[0]
+                            # Remap orig_idx back to exact chunk indices!
+                            pk_non["orig_idx"] = [non_orig[i] for i in pk_non["orig_idx"]]
+                            pk_xxs["orig_idx"] = [xxs_orig[i] for i in pk_xxs["orig_idx"]]
+
+                            # Launch CPU GenScore graph build for BOTH sub-batches asynchronously NOW!
+                            non_paths_b = [c_paths[oi] for oi in pk_non["orig_idx"]]
+                            xxs_paths_b = [c_paths[oi] for oi in pk_xxs["orig_idx"]]
+                            fut_both = _gs_bg_pool.submit(
+                                gs.build_ligand_graphs_batch, non_paths_b + xxs_paths_b, n_threads
+                            )
+
+                            t_mc0 = time.perf_counter()
+                            ce_non = torch.empty((pk_non["n_lig"], chains_tot), dtype=torch.float32, device="cuda")
+                            cc_non = torch.empty((pk_non["n_lig"], chains_tot, 7 + max_t), dtype=torch.float32, device="cuda")
+                            q_non = torch.empty(pk_non["n_lig"], dtype=torch.int32, device="cuda")
+                            bo_non = torch.empty(pk_non["n_lig"] * 9, dtype=torch.int32, device="cuda")
+
+                            ce_xxs = torch.empty((pk_xxs["n_lig"], chains_tot), dtype=torch.float32, device="cuda")
+                            cc_xxs = torch.empty((pk_xxs["n_lig"], chains_tot, 7 + max_t), dtype=torch.float32, device="cuda")
+                            q_xxs = torch.empty(pk_xxs["n_lig"], dtype=torch.int32, device="cuda")
+                            bo_xxs = torch.empty(pk_xxs["n_lig"] * 9, dtype=torch.int32, device="cuda")
+
+                            s1_mc, s2_mc = torch.cuda.Stream(), torch.cuda.Stream()
+                            ev_ready = torch.cuda.Event()
+                            ev_ready.record(torch.cuda.current_stream())
+                            s1_mc.wait_event(ev_ready)
+                            s2_mc.wait_event(ev_ready)
+
+                            a_lib.launch_accurate_vina_mc_stream(
+                                0, g32.data_ptr(), ni, nj, nk, ix, iy, iz, float(spacing), 1e6,
+                                pk_non["descs_g"].data_ptr(), pk_non["lxyz_g"].data_ptr(), pk_non["xs_g"].data_ptr(),
+                                pk_non["par_g"].data_ptr(), pk_non["ab_g"].data_ptr(), pk_non["ae_g"].data_ptr(),
+                                pk_non["ro_g"].data_ptr(), pk_non["ra_g"].data_ptr(), pk_non["pairs_g"].data_ptr(),
+                                pk_non["n_lig"], chains_tot, base_d, dpr, 0, 0, 10, 10.0, 25.0,
+                                1, 1.2, 1.2, int(pol_start), int(fast_exp),
+                                float(mid_frac1), float(prune_margin1), float(mid_frac2), float(prune_margin2),
+                                q_non.data_ptr(), bo_non.data_ptr(), 0, int(seed),
+                                cx, cy, cz, float(size[0]), float(size[1]), float(size[2]),
+                                ce_non.data_ptr(), cc_non.data_ptr(), 7 + max_t, s1_mc.cuda_stream,
+                            )
+                            a_lib.launch_accurate_vina_mc_stream(
+                                -1, g32.data_ptr(), ni, nj, nk, ix, iy, iz, float(spacing), 1e6,
+                                pk_xxs["descs_g"].data_ptr(), pk_xxs["lxyz_g"].data_ptr(), pk_xxs["xs_g"].data_ptr(),
+                                pk_xxs["par_g"].data_ptr(), pk_xxs["ab_g"].data_ptr(), pk_xxs["ae_g"].data_ptr(),
+                                pk_xxs["ro_g"].data_ptr(), pk_xxs["ra_g"].data_ptr(), pk_xxs["pairs_g"].data_ptr(),
+                                pk_xxs["n_lig"], chains_tot, base_d, dpr, 0, 0, 10, 10.0, 25.0,
+                                1, 1.2, 1.2, int(pol_start), int(fast_exp),
+                                float(mid_frac1), float(prune_margin1), float(mid_frac2), float(prune_margin2),
+                                q_xxs.data_ptr(), bo_xxs.data_ptr(), 0, int(seed),
+                                cx, cy, cz, float(size[0]), float(size[1]), float(size[2]),
+                                ce_xxs.data_ptr(), cc_xxs.data_ptr(), 7 + max_t, s2_mc.cuda_stream,
+                            )
+                            torch.cuda.synchronize()
+                            tot_mc_s += time.perf_counter() - t_mc0
+                            all_g = fut_both.result()
+                            pk_non["_pre_gs_graphs"] = all_g[: pk_non["n_lig"]]
+                            pk_xxs["_pre_gs_graphs"] = all_g[pk_non["n_lig"] :]
+                            work_items.append((0, pk_non, ce_non, cc_non))
+                            work_items.append((0, pk_xxs, ce_xxs, cc_xxs))
+                            continue
+                        elif n_xxs == n_lig:
+                            packed["_mc_bid"] = -1
+                    work_items.append((bid, packed, None, None))
+
+                for bid, packed, pre_ce, pre_cc in work_items:
+                    max_a, max_t, _, _ = BUCKET_SPECS[bid]
+                    n_lig = packed["n_lig"]
+                    cps = chains_by_bucket[bid]
+                    chains_tot = n_seeds * cps
+                    base_d, dpr = depth_by_bucket[bid]
+
+                    # ------------------------------------------------------------
+                    # STAGE 1 + 2: AccurateVinaCUDA MC + GPU Pooled Clustering
+                    # ------------------------------------------------------------
+                    fut_gs_graphs = None
+                    pre_graphs = packed.pop("_pre_gs_graphs", None)
+                    if pre_graphs is None:
+                        b_paths_bg = [c_paths[orig_i] for orig_i in packed["orig_idx"]]
+                        fut_gs_graphs = _gs_bg_pool.submit(
+                            gs.build_ligand_graphs_batch, b_paths_bg, n_threads
+                        )
+
+                    t_mc0 = time.perf_counter()
+                    if pre_ce is not None and pre_cc is not None:
+                        cand_e, cand_c = pre_ce, pre_cc
+                    else:
+                        cand_e = torch.empty((n_lig, chains_tot), dtype=torch.float32, device="cuda")
+                        cand_c = torch.empty((n_lig, chains_tot, 7 + max_t), dtype=torch.float32, device="cuda")
+                        lig_next_chain = torch.empty(n_lig, dtype=torch.int32, device="cuda")
+                        lig_best_ord = torch.empty(n_lig * 9, dtype=torch.int32, device="cuda")
+                        mc_bid = int(packed.pop("_mc_bid", bid))
+                        a_lib.launch_accurate_vina_mc_stream(
+                            mc_bid, g32.data_ptr(), ni, nj, nk, ix, iy, iz, float(spacing), 1e6,
+                            packed["descs_g"].data_ptr(), packed["lxyz_g"].data_ptr(), packed["xs_g"].data_ptr(),
+                            packed["par_g"].data_ptr(), packed["ab_g"].data_ptr(), packed["ae_g"].data_ptr(),
+                            packed["ro_g"].data_ptr(), packed["ra_g"].data_ptr(), packed["pairs_g"].data_ptr(),
+                            n_lig, chains_tot, base_d, dpr, 0, 0, 10, 10.0, 25.0,
+                            1, 1.2, 1.2,
+                            int(pol_start), int(fast_exp),
+                            float(mid_frac1), float(prune_margin1), float(mid_frac2), float(prune_margin2),
+                            lig_next_chain.data_ptr(), lig_best_ord.data_ptr(),
+                            0, int(seed),
+                            cx, cy, cz, float(size[0]), float(size[1]), float(size[2]),
+                            cand_e.data_ptr(), cand_c.data_ptr(), 7 + max_t, 0,
+                        )
+
+                    # GPU pooled cross-seed clustering (n_seed_groups=1, cands_per_group=chains_tot, no_clash=1!)
+                    grp_cnt = torch.zeros(n_lig, dtype=torch.int32, device="cuda")
+                    out_v = torch.empty(n_lig * num_modes, dtype=torch.float32, device="cuda")
+                    out_ctr = torch.empty((n_lig * num_modes, 3), dtype=torch.float32, device="cuda")
+                    out_h = torch.empty((n_lig * num_modes, max_a, 3), dtype=torch.float32, device="cuda")
+                    out_cidx = torch.empty(n_lig * num_modes, dtype=torch.int32, device="cuda")
+                    a_lib.launch_cluster_and_expand_accurate(
+                        bid, packed["descs_g"].data_ptr(), packed["lxyz_g"].data_ptr(),
+                        packed["par_g"].data_ptr(), packed["ab_g"].data_ptr(), packed["ae_g"].data_ptr(),
+                        packed["ro_g"].data_ptr(), packed["ra_g"].data_ptr(), packed["hidx_g"].data_ptr(),
+                        cand_e.data_ptr(), cand_c.data_ptr(),
+                        n_lig, 1, chains_tot, num_modes, float(min_rmsd_by_bucket[bid]), float(energy_range), 1,
+                        grp_cnt.data_ptr(), out_v.data_ptr(), out_ctr.data_ptr(), out_h.data_ptr(),
+                        out_cidx.data_ptr(), 0,
+                    )
                     torch.cuda.synchronize()
-                    tot_ref_s += time.perf_counter() - t_r0
-                else:
-                    win_confs_np = win_confs_g.cpu().numpy()
-                    for wi, p_i in enumerate(win_p_idxs):
-                        orig_i, w_s, w_a, w_gs, w_v, max_vs, n_m = win_meta[p_i]
-                        chunk_rows[orig_i] = {
-                            "cnn_vs": w_s * w_a,
-                            "cnn_score": w_s,
-                            "cnn_affinity": w_a,
-                            "genscore": w_gs,
-                            "vina_affinity": w_v,
-                            "max_cnn_vs": max_vs,
-                            "n_modes": n_m,
-                        }
-                        chunk_best_confs[orig_i] = win_confs_np[wi]
+                    tot_mc_s += time.perf_counter() - t_mc0
+
+                    # ------------------------------------------------------------
+                    # STAGE 3: Batched HyperCNN (3-model exact) + Batched GenScore
+                    # ------------------------------------------------------------
+                    t_sc0 = time.perf_counter()
+                    cnts_np = grp_cnt.cpu().numpy()
+                    total_modes = int(cnts_np.sum())
+                    if total_modes == 0:
+                        if fut_gs_graphs is not None:
+                            fut_gs_graphs.result()
+                        for orig_i in packed["orig_idx"]:
+                            chunk_rows[orig_i] = {
+                                "cnn_vs": None, "cnn_score": None, "cnn_affinity": None,
+                                "genscore": None, "vina_affinity": None, "max_cnn_vs": None, "n_modes": 0,
+                            }
+                        continue
+
+                    # Build flat index arrays for ALL valid modes across ALL ligands in this bucket!
+                    slots_list, ligs_list = [], []
+                    pose_offs = [0]
+                    for p_i in range(n_lig):
+                        cnt = int(cnts_np[p_i])
+                        if cnt > 0:
+                            base_s = p_i * num_modes
+                            slots_list.append(np.arange(base_s, base_s + cnt, dtype=np.int32))
+                            ligs_list.append(np.full(cnt, p_i, dtype=np.int32))
+                        pose_offs.append(pose_offs[-1] + cnt)
+                    slots_g = torch.from_numpy(np.concatenate(slots_list)).cuda()
+                    ligs_g = torch.from_numpy(np.concatenate(ligs_list)).cuda()
+
+                    # Batched exact 3-model GNINA CNN scoring (TritonDualDense13 for s2a+s2b!)
+                    gn_s_t, gn_a_t = _score_gnina_3models(
+                        cnn, bid, cells, packed, out_h, out_ctr, slots_g, ligs_g,
+                        triton_dual_dense=triton_dual_dense,
+                    )
+                    gn_s_all = gn_s_t.cpu().numpy()
+                    gn_a_all = gn_a_t.cpu().numpy()
+                    v_all_np = out_v[slots_g.long()].cpu().numpy()
+                    cidx_all_np = out_cidx[slots_g.long()].cpu().numpy()
+
+                    # Collect overlapped CPU ligand graphs -> single Triton MDN head + single Triton AABB pose score!
+                    gs_graphs = pre_graphs if pre_graphs is not None else fut_gs_graphs.result()
+                    all_pi, all_sig, all_mu, nl_counts = gs.compute_mdn_from_graphs(gs_graphs)
+                    n_gauss = int(all_pi.shape[-1])
+                    lig_nh_np = packed["lig_nh_g"].cpu().numpy()
+
+                    mdn_atom_offs = []
+                    atom_off = 0
+                    safe_na = []
+                    for p_i in range(n_lig):
+                        nl = nl_counts[p_i]
+                        mdn_atom_offs.append(atom_off)
+                        safe_na.append(min(int(lig_nh_np[p_i]), int(nl)))
+                        atom_off += nl
+
+                    lig_safe_na_g = torch.tensor(safe_na, dtype=torch.int32, device="cuda")
+                    lig_aoff_g = torch.tensor(mdn_atom_offs, dtype=torch.int32, device="cuda")
+                    gs_s_all = gs.score_poses_batch_triton(
+                        out_h, slots_g, ligs_g, lig_safe_na_g, lig_aoff_g,
+                        all_pi, all_sig, all_mu, dist_thresh=5.0,
+                    ).cpu().numpy()
+
+                    # Select winning Top-1 pose per ligand via parameter-free consensus
+                    win_p_idxs = []
+                    win_cidxs = []
+                    win_mdn_offs = []
+                    win_meta = {}
+                    for p_i, orig_i in enumerate(packed["orig_idx"]):
+                        p0, p1 = pose_offs[p_i], pose_offs[p_i + 1]
+                        if p1 == p0:
+                            chunk_rows[orig_i] = {
+                                "cnn_vs": None, "cnn_score": None, "cnn_affinity": None,
+                                "genscore": None, "vina_affinity": None, "max_cnn_vs": None, "n_modes": 0,
+                            }
+                            continue
+                        gn_s = gn_s_all[p0:p1]
+                        gn_a = gn_a_all[p0:p1]
+                        gs_s = gs_s_all[p0:p1]
+                        v_cl = v_all_np[p0:p1]
+                        ens = _zscore_np(gn_s) + _zscore_np(gs_s) + 0.5 * _zscore_np(-v_cl)
+                        best_k = int(np.argmax(ens))
+                        win_p_idxs.append(p_i)
+                        win_cidxs.append(int(cidx_all_np[p0 + best_k]))
+                        win_mdn_offs.append(mdn_atom_offs[p_i] * n_res_p * n_gauss)
+                        win_meta[p_i] = (
+                            orig_i,
+                            float(gn_s[best_k]), float(gn_a[best_k]),
+                            float(gs_s[best_k]), float(v_cl[best_k]),
+                            float(np.max(gn_s * gn_a)), int(p1 - p0),
+                        )
+                    torch.cuda.synchronize()
+                    tot_score_s += time.perf_counter() - t_sc0
+
+                    # ------------------------------------------------------------
+                    # STAGE 4: Fused Batched CUDA Torsion-Tree Top-1 Polish!
+                    # ------------------------------------------------------------
+                    n_win = len(win_p_idxs)
+                    if n_win == 0:
+                        continue
+
+                    cand_c_flat = cand_c.view(n_lig * chains_tot, 7 + max_t)
+                    win_cidx_g = torch.tensor(win_cidxs, dtype=torch.long, device="cuda")
+                    win_confs_g = cand_c_flat[win_cidx_g].contiguous()
+
+                    if refine_top1:
+                        t_r0 = time.perf_counter()
+                        ref_confs_g = torch.empty_like(win_confs_g)
+                        ref_h_g = torch.empty((n_win, max_a, 3), dtype=torch.float32, device="cuda")
+                        ref_v_g = torch.empty(n_win, dtype=torch.float32, device="cuda")
+                        mdn_off_g = torch.tensor(win_mdn_offs, dtype=torch.int32, device="cuda")
+                        plig_g = torch.tensor(win_p_idxs, dtype=torch.int32, device="cuda")
+
+                        a_lib.launch_refine_genscore_vina_cuda(
+                            bid, g32.data_ptr(), ni, nj, nk, ix, iy, iz, float(spacing), 1e6,
+                            packed["descs_g"].data_ptr(), packed["lxyz_g"].data_ptr(), packed["xs_g"].data_ptr(),
+                            packed["par_g"].data_ptr(), packed["ab_g"].data_ptr(), packed["ae_g"].data_ptr(),
+                            packed["ro_g"].data_ptr(), packed["ra_g"].data_ptr(),
+                            packed["hidx_g"].data_ptr(), packed["pairs_g"].data_ptr(),
+                            packed["lig_hrad_g"].data_ptr(),
+                            rec_clash_xyz_g.data_ptr(), rec_clash_rad_g.data_ptr(), n_rec_clash,
+                            ppos_c.data_ptr(), n_res_p, max_res_a,
+                            all_pi.data_ptr(), all_sig.data_ptr(), all_mu.data_ptr(),
+                            mdn_off_g.data_ptr(), n_gauss, plig_g.data_ptr(),
+                            win_confs_g.data_ptr(), n_win,
+                            float(refine_lambda_vina), int(refine_steps), 0.06,
+                            2.0, 0.6, 0.8, 0.80, 50.0,
+                            ref_confs_g.data_ptr(), ref_h_g.data_ptr(), ref_v_g.data_ptr(),
+                        )
+
+                        # Re-score all refined Top-1 poses in ONE batched CNN call!
+                        ref_ctrs_g = torch.empty((n_win, 3), dtype=torch.float32, device="cuda")
+                        for wi, p_i in enumerate(win_p_idxs):
+                            nh = int(lig_nh_np[p_i])
+                            ref_ctrs_g[wi] = ref_h_g[wi, :nh, :].mean(dim=0)
+                        r_slots_g = torch.arange(n_win, dtype=torch.int32, device="cuda")
+                        r_gn_s_t, r_gn_a_t = _score_gnina_3models(cnn, bid, cells, packed, ref_h_g, ref_ctrs_g, r_slots_g, plig_g, triton_dual_dense=triton_dual_dense)
+                        r_gn_s_np = r_gn_s_t.cpu().numpy()
+                        r_gn_a_np = r_gn_a_t.cpu().numpy()
+                        r_v_np = ref_v_g.cpu().numpy()
+                        ref_confs_np = ref_confs_g.cpu().numpy()
+                        r_gs_all = gs.score_poses_batch_triton(
+                            ref_h_g, r_slots_g, plig_g, lig_safe_na_g, lig_aoff_g,
+                            all_pi, all_sig, all_mu, dist_thresh=5.0,
+                        ).cpu().numpy()
+
+                        for wi, p_i in enumerate(win_p_idxs):
+                            orig_i, _, _, _, _, max_vs, n_m = win_meta[p_i]
+                            r_gs = float(r_gs_all[wi])
+                            w_s, w_a = float(r_gn_s_np[wi]), float(r_gn_a_np[wi])
+                            chunk_rows[orig_i] = {
+                                "cnn_vs": w_s * w_a,
+                                "cnn_score": w_s,
+                                "cnn_affinity": w_a,
+                                "genscore": r_gs,
+                                "vina_affinity": float(r_v_np[wi]),
+                                "max_cnn_vs": max_vs,
+                                "n_modes": n_m,
+                            }
+                            chunk_best_confs[orig_i] = ref_confs_np[wi]
+                        torch.cuda.synchronize()
+                        tot_ref_s += time.perf_counter() - t_r0
+                    else:
+                        win_confs_np = win_confs_g.cpu().numpy()
+                        for wi, p_i in enumerate(win_p_idxs):
+                            orig_i, w_s, w_a, w_gs, w_v, max_vs, n_m = win_meta[p_i]
+                            chunk_rows[orig_i] = {
+                                "cnn_vs": w_s * w_a,
+                                "cnn_score": w_s,
+                                "cnn_affinity": w_a,
+                                "genscore": w_gs,
+                                "vina_affinity": w_v,
+                                "max_cnn_vs": max_vs,
+                                "n_modes": n_m,
+                            }
+                            chunk_best_confs[orig_i] = win_confs_np[wi]
+
+            finally:
+                _gs_bg_pool.shutdown(wait=False)
 
             for i, lid in enumerate(c_ids):
                 row = chunk_rows[i] or {
