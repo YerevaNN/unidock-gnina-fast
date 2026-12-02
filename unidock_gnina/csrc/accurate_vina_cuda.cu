@@ -1,11 +1,11 @@
 // AccurateVinaCUDA Engine (accurate_vina_cuda.cu)
-// Scorer-agnostic enhanced AutoDock Vina MC+L-BFGS sampler for high-accuracy redocking & flexible ligands:
-//   - LBFGS_M = 8 curvature memory (vs 3 in fast_vina_cuda) for high-DOF torsion spaces
-//   - DOF-adaptive search depth: eff_depth = search_depth + depth_per_rot * n_rot
-//   - Flexible-ligand MC moves (mutate_mode=1): balanced rigid-body probability (never starved at high n_rot),
-//     concerted multi-torsion crankshaft moves, and coupled rigid+torsion moves
-//   - Two-stage linear simulated annealing (temp_init -> temp_final over first 35% of steps)
-//   - High-capacity clustering (MAX_CAND=2048) with basin cluster-size tracking
+// High-accuracy, high-throughput GPU docking & refinement engine:
+//   1. accurate_vina_mc_kernel: LBFGS_M=8, DOF-adaptive depth (base + dpr*nt), flexible MC moves
+//      (balanced rigid + crankshaft + coupled), smart early-polish skip, high-occupancy 1-lig dispatch.
+//   2. cluster_and_expand_accurate_kernel: GPU-native pooled cross-seed RMSD clustering with
+//      warp-parallel distance check, energy_range cutoff, and Vina <= 0 physical clash filter.
+//   3. refine_genscore_vina_cuda_kernel: Warp-parallel (32 threads/pose) fused 50-step cosine-Adam
+//      torsion-tree refiner with exact analytical Vina grid + intra + smooth GenScore MDN + PB steric wall.
 
 #include <cuda_runtime.h>
 #include <curand_kernel.h>
@@ -15,6 +15,7 @@
 
 #define NUM_XS_TYPES 19
 #define M_PI_F 3.14159265358979323846f
+#define INV_SQRT_2PI 0.3989422804014327f
 #define EPS_FL 1e-6f
 
 #define W_GAUSS1   (-0.035579f)
@@ -184,6 +185,19 @@ __device__ __forceinline__ float eval_vina_pair_lut_acc(
     return e;
 }
 
+// ============================================================================
+// PART 1: ACCURATE VINA MC + L-BFGS(M=8) KERNEL
+// ============================================================================
+__device__ __forceinline__ int float_to_ord(float f) {
+    int i = __float_as_int(f);
+    return (i >= 0) ? i : (i ^ 0x7fffffff);
+}
+
+__device__ __forceinline__ float ord_to_float(int u) {
+    int i = (u >= 0) ? u : (u ^ 0x7fffffff);
+    return __int_as_float(i);
+}
+
 template<int MAX_A, int MAX_T, int MAX_R, int MAX_P, int LBFGS_M>
 __global__ void accurate_vina_mc_kernel(
     const VinaGridDesc gd,
@@ -195,6 +209,8 @@ __global__ void accurate_vina_mc_kernel(
     int bfgs_explore_steps, int bfgs_polish_steps, int ls_trials,
     float v_grid_exp, float polish_raw_margin,
     int mutate_mode, float temp_init, float temp_final,
+    int pol_start, int fast_exp, float mid_frac1, float prune_margin1, float mid_frac2, float prune_margin2,
+    int* __restrict__ g_lig_next_chain, int* __restrict__ g_lig_best_ord,
     unsigned long long base_seed,
     float box_cx, float box_cy, float box_cz, float box_sx, float box_sy, float box_sz,
     float* __restrict__ out_energies, float* __restrict__ out_confs
@@ -210,13 +226,8 @@ __global__ void accurate_vina_mc_kernel(
     __shared__ float s_rel_orig[MAX_R][3], s_rel_axis[MAX_R][3];
     __shared__ IntraPair s_pairs[MAX_P];
     __shared__ float2 s_dlut[DLUT_N];
-    __shared__ int s_next_chain;
 
-    int per_blk = (chains_per_lig + gridDim.y - 1) / gridDim.y;
-    int c_start = blockIdx.y * per_blk;
-    int c_end = min(c_start + per_blk, chains_per_lig);
-
-    if (tid == 0) { s_desc = lig_descs[lig_idx]; s_next_chain = c_start + blockDim.x; }
+    if (tid == 0) { s_desc = lig_descs[lig_idx]; }
     for (int i = tid; i < DLUT_N; i += blockDim.x) {
         float d = DLUT_MIN + (float)i * (1.0f / DLUT_INV_STEP);
         float g1 = __expf(-4.0f * d * d), dm3 = d - 3.0f, g2 = __expf(-0.25f * dm3 * dm3);
@@ -247,12 +258,21 @@ __global__ void accurate_vina_mc_kernel(
     const int D = 6 + nt;
     const int eff_depth = base_search_depth + depth_per_rot * nt;
     const int anneal_steps = max(1, (eff_depth * 35) / 100);
-    const int auto_exp = min(64, max(24, (30 + na + 2 * nt) / 2));
-    const int auto_pol = min(80, max(32, (40 + na + 2 * nt) / 2));
+    const int mid_step1 = (mid_frac1 > 0.0f) ? max(pol_start + 2, (int)((float)eff_depth * mid_frac1)) : 0;
+    const int mid_step2 = (mid_frac2 > 0.0f) ? max(mid_step1 + 4, (int)((float)eff_depth * mid_frac2)) : 0;
+    const int auto_exp = (fast_exp > 0)
+        ? min(40, max(18, (25 + na + nt) / 2))
+        : min(64, max(24, (30 + na + 2 * nt) / 2));
+    const int auto_pol = (fast_exp > 0)
+        ? min(64, max(28, (36 + na + 2 * nt) / 2))
+        : min(80, max(32, (40 + na + 2 * nt) / 2));
     const int n_exp = (bfgs_explore_steps > 0) ? bfgs_explore_steps : auto_exp;
     const int n_pol = (bfgs_polish_steps > 0) ? bfgs_polish_steps : auto_pol;
+    const int min_bfgs_it = (fast_exp > 0) ? 6 : 8;
+    const float bfgs_df_tol = (fast_exp > 0) ? 2e-3f : 1e-3f;
     const float gr = fmaxf(s_desc.gyration_r, 0.5f);
     const size_t seed_lig = (size_t)s_desc.seed_id;
+    int* lig_best_arr = g_lig_best_ord ? (g_lig_best_ord + lig_idx * 9) : nullptr;
 
     float cur_conf[7+MAX_T], best_conf[7+MAX_T], x[7+MAX_T], x_orig[7+MAX_T], x_eval[7+MAX_T];
     float g[6+MAX_T], g_eval[6+MAX_T], p_dir[6+MAX_T];
@@ -293,25 +313,19 @@ __global__ void accurate_vina_mc_kernel(
             return;
         }
 
-        // mutate_mode == 1: First-principles flexible-ligand MC proposal
-        // Never starve rigid-body moves at high n_rot (minimum 40% combined trans+rot).
         float p_rigid = fmaxf(0.40f, 2.0f / (float)(2 + nt));
         float u = curand_uniform(&rng);
         if (u < 0.5f * p_rigid) {
-            // Translation: 2.0 A ball (with occasional 3.5 A hop during early annealing)
             float amp = (step_idx < anneal_steps && sw < 0.25f) ? 3.5f : 2.0f;
             x[0] += amp * sx; x[1] += amp * sy; x[2] += amp * sz;
         } else if (u < p_rigid) {
-            // Rigid rotation
             float fac = 2.0f / gr, dq[4];
             rotvec_to_quat(fac*sx, fac*sy, fac*sz, dq);
             float qold[4] = {x[3], x[4], x[5], x[6]};
             quat_mul(dq, qold, &x[3]); quat_norm(&x[3]);
         } else {
-            // Torsion move
             float v = curand_uniform(&rng);
             if (nt >= 4 && v < 0.35f) {
-                // Concerted multi-torsion crankshaft move (2-3 torsions locally perturbed)
                 int k = (nt >= 12) ? 3 : 2;
                 float4 n4 = curand_normal4(&rng);
                 float ns[3] = {n4.x, n4.y, n4.z};
@@ -320,7 +334,6 @@ __global__ void accurate_vina_mc_kernel(
                     x[7 + t] = norm_angle(x[7 + t] + 0.55f * ns[j]);
                 }
             } else if (nt >= 4 && v < 0.55f) {
-                // Coupled small rigid adjustment + 1 global torsion flip
                 if (sw < 0.5f) {
                     x[0] += 1.0f * sx; x[1] += 1.0f * sy; x[2] += 1.0f * sz;
                 } else {
@@ -332,15 +345,14 @@ __global__ void accurate_vina_mc_kernel(
                 int t = curand(&rng) % nt;
                 x[7 + t] = (curand_uniform(&rng) - 0.5f) * 2.0f * M_PI_F;
             } else {
-                // Classic global uniform torsion flip
                 int t = curand(&rng) % nt;
                 x[7 + t] = (sw - 0.5f) * 2.0f * M_PI_F;
             }
         }
     };
 
-    int chain_local = c_start + tid;
-    int state = (chain_local < c_end) ? 0 : 2;
+    int chain_local = atomicAdd(&g_lig_next_chain[lig_idx], 1);
+    int state = (chain_local < chains_per_lig) ? 0 : 2;
     int mc_step=0, bfgs_step=0, ls_tr=0, bfgs_max_it=n_exp, phase=0;
     float v_intra=10.0f, v_grid=v_grid_exp, f_orig=1e30f, f0=1e30f, f0_raw=1e30f, f_orig_raw=1e30f;
     float pg=0.0f, alpha=1.0f, cur_e=1e30f, best_e=1e30f;
@@ -496,7 +508,7 @@ __global__ void accurate_vina_mc_kernel(
                         l_s[slot][i]=si; l_y[slot][i]=yi; sy+=si*yi; yy+=yi*yi;
                         g[i]=g_eval[i]; gg+=g_eval[i]*g_eval[i];
                     }
-                    if (gg < 1e-8f || (bfgs_step >= 8 && df >= 0.0f && df < 1e-3f) || (bfgs_step + 1 >= bfgs_max_it)) {
+                    if (gg < 1e-8f || (bfgs_step >= min_bfgs_it && df >= 0.0f && df < bfgs_df_tol) || (bfgs_step + 1 >= bfgs_max_it)) {
                         bfgs_finished = true;
                     } else {
                         if (sy >= EPS_FL && yy > EPS_FL) {
@@ -532,6 +544,24 @@ __global__ void accurate_vina_mc_kernel(
 
             if (bfgs_finished) {
                 if (f0 > f_orig) { f0 = f_orig; f0_raw = f_orig_raw; for (int i = 0; i < 7 + nt; ++i) x[i] = x_orig[i]; }
+                auto check_prune = [&]() -> bool {
+                    if (!lig_best_arr || best_e > 1e20f) return false;
+                    int oct = ((best_conf[0] >= box_cx) ? 1 : 0) | ((best_conf[1] >= box_cy) ? 2 : 0) | ((best_conf[2] >= box_cz) ? 4 : 0);
+                    if (mid_step1 > 0 && mc_step == mid_step1 && prune_margin1 > 0.0f) {
+                        float g_best = ord_to_float(__ldcg(&lig_best_arr[0]));
+                        float o_best = ord_to_float(__ldcg(&lig_best_arr[1 + oct]));
+                        if ((o_best < 1e19f && best_e > o_best + prune_margin1) || (g_best < 1e19f && best_e > g_best + 2.0f * prune_margin1))
+                            return true;
+                    }
+                    if (mid_step2 > 0 && mc_step == mid_step2 && prune_margin2 > 0.0f) {
+                        float g_best = ord_to_float(__ldcg(&lig_best_arr[0]));
+                        float o_best = ord_to_float(__ldcg(&lig_best_arr[1 + oct]));
+                        if ((o_best < 1e19f && best_e > o_best + prune_margin2) || (g_best < 1e19f && best_e > g_best + 2.0f * prune_margin2))
+                            return true;
+                    }
+                    return false;
+                };
+
                 if (phase == 0) {
                     float cur_T = temp_final;
                     if (temp_init > temp_final && mc_step < anneal_steps) {
@@ -544,8 +574,12 @@ __global__ void accurate_vina_mc_kernel(
                     if (accepted) {
                         cur_e = f0;
                         for (int i = 0; i < 7 + nt; ++i) cur_conf[i] = x[i];
-                        if (cur_e < best_e && (polish_raw_margin <= 0.0f || mc_step == 0 || f0_raw < best_e + polish_raw_margin))
+                        bool past_warm = (pol_start <= 0) || (mc_step >= pol_start) || (mc_step + 1 >= eff_depth);
+                        if (past_warm && cur_e < best_e && (polish_raw_margin <= 0.0f || mc_step == 0 || f0_raw < best_e + polish_raw_margin))
                             trig_pol = true;
+                    }
+                    if (!trig_pol && (mc_step + 1 >= eff_depth || (mid_step1 > 0 && mc_step + 1 == mid_step1)) && best_e > 1e20f) {
+                        trig_pol = true;
                     }
                     if (trig_pol) {
                         phase=1; v_intra=1000.0f; v_grid=1000.0f; bfgs_max_it=n_pol;
@@ -553,7 +587,7 @@ __global__ void accurate_vina_mc_kernel(
                         state=0;
                     } else {
                         mc_step++;
-                        if (mc_step < eff_depth) {
+                        if (mc_step < eff_depth && !check_prune()) {
                             v_intra=10.0f; v_grid=v_grid_exp; bfgs_max_it=n_exp; mutate_into_x(mc_step);
                             for (int i = 0; i < 7 + nt; ++i) x_eval[i] = x[i];
                             state=0;
@@ -562,9 +596,18 @@ __global__ void accurate_vina_mc_kernel(
                 } else {
                     cur_e = f0;
                     for (int i = 0; i < 7 + nt; ++i) cur_conf[i] = x[i];
-                    if (f0 < best_e) { best_e = f0; for (int i = 0; i < 7 + nt; ++i) best_conf[i] = x[i]; }
+                    if (f0 < best_e) {
+                        best_e = f0;
+                        for (int i = 0; i < 7 + nt; ++i) best_conf[i] = x[i];
+                        if (lig_best_arr) {
+                            int eo = float_to_ord(best_e);
+                            atomicMin(&lig_best_arr[0], eo);
+                            int oct = ((best_conf[0] >= box_cx) ? 1 : 0) | ((best_conf[1] >= box_cy) ? 2 : 0) | ((best_conf[2] >= box_cz) ? 4 : 0);
+                            atomicMin(&lig_best_arr[1 + oct], eo);
+                        }
+                    }
                     phase=0; mc_step++;
-                    if (mc_step < eff_depth) {
+                    if (mc_step < eff_depth && !check_prune()) {
                         v_intra=10.0f; v_grid=v_grid_exp; bfgs_max_it=n_exp; mutate_into_x(mc_step);
                         for (int i = 0; i < 7 + nt; ++i) x_eval[i] = x[i];
                         state=0;
@@ -576,14 +619,590 @@ __global__ void accurate_vina_mc_kernel(
                     out_energies[gchain] = best_e;
                     float* dst = out_confs + gchain * (7 + MAX_T);
                     for (int i = 0; i < 7 + nt; ++i) dst[i] = best_conf[i];
-                    int next_c = atomicAdd(&s_next_chain, 1);
-                    if (next_c < c_end) { chain_local = next_c; init_new_chain(chain_local); }
+                    int next_c = atomicAdd(&g_lig_next_chain[lig_idx], 1);
+                    if (next_c < chains_per_lig) { chain_local = next_c; init_new_chain(chain_local); }
                 }
             }
         }
     }
 }
 
+// ============================================================================
+// PART 1B: WARP-COOPERATIVE (32 THREADS / CHAIN) ACCURATE VINA MC + L-BFGS(M=8)
+// Zero-approximation parallelization for low-batch / single-ligand redocking:
+//   - 32 threads cooperate on ONE MC chain (zero SIMT branch divergence!)
+//   - Parallel atom FK + Vina grid eval + contiguous-chunk intra-pair eval
+//   - Register-distributed L-BFGS(M=8) via warp shuffles (0 bytes local stack!)
+// ============================================================================
+__device__ __forceinline__ float warp_sum32(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+    return v;
+}
+
+template<int MAX_A, int MAX_T, int MAX_R>
+struct WarpMCState {
+    float coords[MAX_A][3];
+    float r_orig[MAX_R][3];
+    float r_axis[MAX_R][3];
+    float r_quat[MAX_R][4];
+    float r_rotmat[MAX_R][9];
+    float p_node[MAX_R][3];
+    float o_node[MAX_R][3];
+    float cur_conf[7 + MAX_T];
+    float best_conf[7 + MAX_T];
+    float x[7 + MAX_T];
+    float x_orig[7 + MAX_T];
+    float x_eval[7 + MAX_T];
+    float g_eval[6 + MAX_T];
+    float p_dir[6 + MAX_T];
+};
+
+template<int MAX_A, int MAX_T, int MAX_R, int MAX_P, int LBFGS_M>
+__global__ void accurate_vina_mc_warp_kernel(
+    const VinaGridDesc gd,
+    const LigandDesc* __restrict__ lig_descs,
+    const float* __restrict__ all_local_xyz, const uint8_t* __restrict__ all_xs,
+    const int* __restrict__ all_rigid_parent, const int* __restrict__ all_atom_begin, const int* __restrict__ all_atom_end,
+    const float* __restrict__ all_rel_origin, const float* __restrict__ all_rel_axis, const IntraPair* __restrict__ all_pairs,
+    int n_ligands, int chains_per_lig, int base_search_depth, int depth_per_rot,
+    int bfgs_explore_steps, int bfgs_polish_steps, int ls_trials,
+    float v_grid_exp, float polish_raw_margin,
+    int mutate_mode, float temp_init, float temp_final,
+    int pol_start, int fast_exp, float mid_frac1, float prune_margin1, float mid_frac2, float prune_margin2,
+    int* __restrict__ g_lig_next_chain, int* __restrict__ g_lig_best_ord,
+    unsigned long long base_seed,
+    float box_cx, float box_cy, float box_cz, float box_sx, float box_sy, float box_sz,
+    float* __restrict__ out_energies, float* __restrict__ out_confs
+) {
+    int lig_idx = blockIdx.x;
+    if (lig_idx >= n_ligands) return;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+
+    __shared__ LigandDesc s_desc;
+    __shared__ float s_local_xyz[MAX_A][3];
+    __shared__ uint8_t s_xs[MAX_A], s_atom_rigid[MAX_A];
+    __shared__ int s_parent[MAX_R], s_abeg[MAX_R], s_aend[MAX_R];
+    __shared__ float s_rel_orig[MAX_R][3], s_rel_axis[MAX_R][3];
+    __shared__ IntraPair s_pairs[MAX_P];
+    __shared__ float2 s_dlut[DLUT_N];
+
+    extern __shared__ float dyn_smem[];
+    WarpMCState<MAX_A, MAX_T, MAX_R>* ws = reinterpret_cast<WarpMCState<MAX_A, MAX_T, MAX_R>*>(dyn_smem) + wid;
+
+    if (tid == 0) { s_desc = lig_descs[lig_idx]; }
+    for (int i = tid; i < DLUT_N; i += blockDim.x) {
+        float d = DLUT_MIN + (float)i * (1.0f / DLUT_INV_STEP);
+        float g1 = __expf(-4.0f * d * d), dm3 = d - 3.0f, g2 = __expf(-0.25f * dm3 * dm3);
+        s_dlut[i].x = W_GAUSS1 * g1 + W_GAUSS2 * g2;
+        s_dlut[i].y = W_GAUSS1 * (-8.0f * d * g1) + W_GAUSS2 * (-0.5f * dm3 * g2);
+    }
+    __syncthreads();
+
+    int na = s_desc.n_atoms, nr = s_desc.n_rigid, nt = nr - 1, np = s_desc.n_pairs;
+    if (na <= 0 || na > MAX_A || nr <= 0 || nr > MAX_R || nt > MAX_T || np > MAX_P) return;
+
+    for (int i = tid; i < na; i += blockDim.x) {
+        int g = s_desc.atom_off + i;
+        s_local_xyz[i][0]=all_local_xyz[3*g+0]; s_local_xyz[i][1]=all_local_xyz[3*g+1]; s_local_xyz[i][2]=all_local_xyz[3*g+2];
+        s_xs[i]=all_xs[g];
+    }
+    for (int r = tid; r < nr; r += blockDim.x) {
+        int g = s_desc.rigid_off + r;
+        s_parent[r]=all_rigid_parent[g]; int ab=all_atom_begin[g], ae=all_atom_end[g];
+        s_abeg[r]=ab; s_aend[r]=ae;
+        s_rel_orig[r][0]=all_rel_origin[3*g+0]; s_rel_orig[r][1]=all_rel_origin[3*g+1]; s_rel_orig[r][2]=all_rel_origin[3*g+2];
+        s_rel_axis[r][0]=all_rel_axis[3*g+0];   s_rel_axis[r][1]=all_rel_axis[3*g+1];   s_rel_axis[r][2]=all_rel_axis[3*g+2];
+        for (int a = ab; a < ae; ++a) s_atom_rigid[a]=(uint8_t)r;
+    }
+    for (int p = tid; p < np; p += blockDim.x) s_pairs[p]=all_pairs[s_desc.pair_off+p];
+    __syncthreads();
+
+    const int D = 6 + nt;
+    const int eff_depth = base_search_depth + depth_per_rot * nt;
+    const int anneal_steps = max(1, (eff_depth * 35) / 100);
+    const int mid_step1 = (mid_frac1 > 0.0f) ? max(pol_start + 2, (int)((float)eff_depth * mid_frac1)) : 0;
+    const int mid_step2 = (mid_frac2 > 0.0f) ? max(mid_step1 + 4, (int)((float)eff_depth * mid_frac2)) : 0;
+    const int auto_exp = (fast_exp > 0)
+        ? min(40, max(18, (25 + na + nt) / 2))
+        : min(64, max(24, (30 + na + 2 * nt) / 2));
+    const int auto_pol = (fast_exp > 0)
+        ? min(64, max(28, (36 + na + 2 * nt) / 2))
+        : min(80, max(32, (40 + na + 2 * nt) / 2));
+    const int n_exp = (bfgs_explore_steps > 0) ? bfgs_explore_steps : auto_exp;
+    const int n_pol = (bfgs_polish_steps > 0) ? bfgs_polish_steps : auto_pol;
+    const int min_bfgs_it = (fast_exp > 0) ? 6 : 8;
+    const float bfgs_df_tol = (fast_exp > 0) ? 2e-3f : 1e-3f;
+    const float gr = fmaxf(s_desc.gyration_r, 0.5f);
+    const size_t seed_lig = (size_t)s_desc.seed_id;
+    int* lig_best_arr = g_lig_best_ord ? (g_lig_best_ord + lig_idx * 9) : nullptr;
+
+    // Register-distributed L-BFGS(M=8) state across the 32 lanes of the warp!
+    constexpr bool HAS_HI = (6 + MAX_T > 32);
+    const int i0 = lane;
+    const int i1 = lane + 32;
+    float ls0[LBFGS_M], ly0[LBFGS_M], l_rho[LBFGS_M];
+    float ls1[HAS_HI ? LBFGS_M : 1], ly1[HAS_HI ? LBFGS_M : 1];
+    float g0 = 0.0f, p0 = 0.0f, g1 = 0.0f, p1 = 0.0f;
+    int l_cnt = 0, l_head = 0;
+    float l_gamma = 1.0f;
+
+    curandStatePhilox4_32_10_t rng; // Only used on lane 0!
+
+    auto conf_inc_w = [&](const float* base, const float* dir, float a, float* dst) {
+        if (lane == 0) {
+            dst[0] = base[0] + a * dir[0];
+            dst[1] = base[1] + a * dir[1];
+            dst[2] = base[2] + a * dir[2];
+            float dq[4];
+            rotvec_to_quat(a * dir[3], a * dir[4], a * dir[5], dq);
+            quat_mul(dq, &base[3], &dst[3]);
+            quat_norm(&dst[3]);
+        }
+        if (lane < nt) {
+            dst[7 + lane] = norm_angle(base[7 + lane] + a * dir[6 + lane]);
+        }
+        __syncwarp();
+    };
+
+    auto rand_ball = [&](float &sx, float &sy, float &sz, float &sw) {
+        while (true) {
+            float4 r4 = curand_uniform4(&rng);
+            sx=(r4.x-0.5f)*2.0f; sy=(r4.y-0.5f)*2.0f; sz=(r4.z-0.5f)*2.0f; sw=r4.w;
+            if (sx*sx + sy*sy + sz*sz < 1.0f) break;
+        }
+    };
+
+    auto mutate_into_x_w = [&](int step_idx) {
+        for (int i = lane; i < 7 + nt; i += 32) ws->x[i] = ws->cur_conf[i];
+        __syncwarp();
+        if (lane == 0) {
+            float sx, sy, sz, sw;
+            rand_ball(sx, sy, sz, sw);
+            if (mutate_mode == 0 || nt == 0) {
+                int which = curand(&rng) % (2 + nt);
+                if (which == 0) { ws->x[0]+=2.0f*sx; ws->x[1]+=2.0f*sy; ws->x[2]+=2.0f*sz; }
+                else if (which == 1) {
+                    float fac = 2.0f / gr, dq[4]; rotvec_to_quat(fac*sx, fac*sy, fac*sz, dq);
+                    float qold[4] = {ws->x[3], ws->x[4], ws->x[5], ws->x[6]};
+                    quat_mul(dq, qold, &ws->x[3]); quat_norm(&ws->x[3]);
+                } else {
+                    ws->x[7 + (which - 2)] = (sw - 0.5f) * 2.0f * M_PI_F;
+                }
+            } else {
+                float p_rigid = fmaxf(0.40f, 2.0f / (float)(2 + nt));
+                float u = curand_uniform(&rng);
+                if (u < 0.5f * p_rigid) {
+                    float amp = (step_idx < anneal_steps && sw < 0.25f) ? 3.5f : 2.0f;
+                    ws->x[0] += amp * sx; ws->x[1] += amp * sy; ws->x[2] += amp * sz;
+                } else if (u < p_rigid) {
+                    float fac = 2.0f / gr, dq[4];
+                    rotvec_to_quat(fac*sx, fac*sy, fac*sz, dq);
+                    float qold[4] = {ws->x[3], ws->x[4], ws->x[5], ws->x[6]};
+                    quat_mul(dq, qold, &ws->x[3]); quat_norm(&ws->x[3]);
+                } else {
+                    float v = curand_uniform(&rng);
+                    if (nt >= 4 && v < 0.35f) {
+                        int k = (nt >= 12) ? 3 : 2;
+                        float4 n4 = curand_normal4(&rng);
+                        float ns[3] = {n4.x, n4.y, n4.z};
+                        for (int j = 0; j < k; ++j) {
+                            int t = curand(&rng) % nt;
+                            ws->x[7 + t] = norm_angle(ws->x[7 + t] + 0.55f * ns[j]);
+                        }
+                    } else if (nt >= 4 && v < 0.55f) {
+                        if (sw < 0.5f) {
+                            ws->x[0] += 1.0f * sx; ws->x[1] += 1.0f * sy; ws->x[2] += 1.0f * sz;
+                        } else {
+                            float fac = 0.6f / gr, dq[4];
+                            rotvec_to_quat(fac*sx, fac*sy, fac*sz, dq);
+                            float qold[4] = {ws->x[3], ws->x[4], ws->x[5], ws->x[6]};
+                            quat_mul(dq, qold, &ws->x[3]); quat_norm(&ws->x[3]);
+                        }
+                        int t = curand(&rng) % nt;
+                        ws->x[7 + t] = (curand_uniform(&rng) - 0.5f) * 2.0f * M_PI_F;
+                    } else {
+                        int t = curand(&rng) % nt;
+                        ws->x[7 + t] = (sw - 0.5f) * 2.0f * M_PI_F;
+                    }
+                }
+            }
+        }
+        __syncwarp();
+    };
+
+    int chain_local = 0;
+    if (lane == 0) chain_local = atomicAdd(&g_lig_next_chain[lig_idx], 1);
+    chain_local = __shfl_sync(0xffffffffu, chain_local, 0);
+
+    int mc_step=0, bfgs_step=0, ls_tr=0, bfgs_max_it=n_exp, phase=0, state=0;
+    float v_intra=10.0f, v_grid=v_grid_exp, f_orig=1e30f, f0=1e30f, f0_raw=1e30f, f_orig_raw=1e30f;
+    float pg=0.0f, alpha=1.0f, cur_e=1e30f, best_e=1e30f;
+
+    auto init_new_chain_w = [&](int cloc) {
+        if (lane == 0) {
+            size_t gchain = seed_lig * (size_t)chains_per_lig + (size_t)cloc;
+            curand_init(base_seed, gchain, 0, &rng);
+            float4 u4 = curand_uniform4(&rng);
+            ws->cur_conf[0]=box_cx+(u4.x-0.5f)*box_sx;
+            ws->cur_conf[1]=box_cy+(u4.y-0.5f)*box_sy;
+            ws->cur_conf[2]=box_cz+(u4.z-0.5f)*box_sz;
+            float4 qn = curand_normal4(&rng);
+            ws->cur_conf[3]=qn.x; ws->cur_conf[4]=qn.y; ws->cur_conf[5]=qn.z; ws->cur_conf[6]=qn.w;
+            quat_norm(&ws->cur_conf[3]);
+            for (int t = 0; t < nt; ++t) ws->cur_conf[7+t] = (curand_uniform(&rng) - 0.5f) * 2.0f * M_PI_F;
+        }
+        __syncwarp();
+        for (int i = lane; i < 7 + nt; i += 32) ws->best_conf[i] = ws->cur_conf[i];
+        __syncwarp();
+        mc_step=0; bfgs_step=0; ls_tr=0; bfgs_max_it=n_exp; phase=0; state=0;
+        v_intra=10.0f; v_grid=v_grid_exp; f_orig=1e30f; f0=1e30f; f0_raw=1e30f; f_orig_raw=1e30f;
+        pg=0.0f; alpha=1.0f; cur_e=1e30f; best_e=1e30f;
+        mutate_into_x_w(0);
+        for (int i = lane; i < 7 + nt; i += 32) ws->x_eval[i] = ws->x[i];
+        __syncwarp();
+    };
+
+    // Contiguous chunk bounds for intra pairs per lane (minimizes shared atomicAdd contention!)
+    const int p_begin = (lane * np) >> 5;
+    const int p_end = ((lane + 1) * np) >> 5;
+
+    while (chain_local < chains_per_lig) {
+        init_new_chain_w(chain_local);
+
+        while (state != 2) {
+            // ---- 1. Forward kinematics (rigid frames on lane 0, atoms across all 32 lanes) ----
+            if (lane == 0) {
+                ws->r_orig[0][0] = ws->x_eval[0];
+                ws->r_orig[0][1] = ws->x_eval[1];
+                ws->r_orig[0][2] = ws->x_eval[2];
+                ws->r_quat[0][0] = ws->x_eval[3];
+                ws->r_quat[0][1] = ws->x_eval[4];
+                ws->r_quat[0][2] = ws->x_eval[5];
+                ws->r_quat[0][3] = ws->x_eval[6];
+                quat_to_rotmat(ws->r_quat[0], ws->r_rotmat[0]);
+                for (int r = 1; r < nr; ++r) {
+                    int par = s_parent[r];
+                    const float* R_par = ws->r_rotmat[par];
+                    float rox=s_rel_orig[r][0], roy=s_rel_orig[r][1], roz=s_rel_orig[r][2];
+                    ws->r_orig[r][0] = ws->r_orig[par][0] + R_par[0]*rox + R_par[1]*roy + R_par[2]*roz;
+                    ws->r_orig[r][1] = ws->r_orig[par][1] + R_par[3]*rox + R_par[4]*roy + R_par[5]*roz;
+                    ws->r_orig[r][2] = ws->r_orig[par][2] + R_par[6]*rox + R_par[7]*roy + R_par[8]*roz;
+                    float rax=s_rel_axis[r][0], ray=s_rel_axis[r][1], raz=s_rel_axis[r][2];
+                    ws->r_axis[r][0] = R_par[0]*rax + R_par[1]*ray + R_par[2]*raz;
+                    ws->r_axis[r][1] = R_par[3]*rax + R_par[4]*ray + R_par[5]*raz;
+                    ws->r_axis[r][2] = R_par[6]*rax + R_par[7]*ray + R_par[8]*raz;
+                    float dq[4];
+                    axis_angle_to_quat(ws->r_axis[r], ws->x_eval[7 + r - 1], dq);
+                    quat_mul(dq, ws->r_quat[par], ws->r_quat[r]);
+                    quat_norm(ws->r_quat[r]);
+                    quat_to_rotmat(ws->r_quat[r], ws->r_rotmat[r]);
+                }
+            }
+            for (int r = lane; r < nr; r += 32) {
+                ws->p_node[r][0]=0.0f; ws->p_node[r][1]=0.0f; ws->p_node[r][2]=0.0f;
+                ws->o_node[r][0]=0.0f; ws->o_node[r][1]=0.0f; ws->o_node[r][2]=0.0f;
+            }
+            __syncwarp();
+
+            // ---- 2. Parallel atom coords + Vina receptor grid evaluation ----
+            float my_e = 0.0f, my_raw_e = 0.0f;
+            for (int a = lane; a < na; a += 32) {
+                int r = (int)s_atom_rigid[a];
+                const float* R = ws->r_rotmat[r];
+                float lx=s_local_xyz[a][0], ly=s_local_xyz[a][1], lz=s_local_xyz[a][2];
+                float dx = R[0]*lx + R[1]*ly + R[2]*lz;
+                float dy = R[3]*lx + R[4]*ly + R[5]*lz;
+                float dz = R[6]*lx + R[7]*ly + R[8]*lz;
+                float ax = ws->r_orig[r][0] + dx;
+                float ay = ws->r_orig[r][1] + dy;
+                float az = ws->r_orig[r][2] + dz;
+                ws->coords[a][0]=ax; ws->coords[a][1]=ay; ws->coords[a][2]=az;
+                int xs = (int)s_xs[a];
+                if (xs < NUM_XS_TYPES) {
+                    float f[3];
+                    my_e += eval_grid_pt_acc(gd, xs, ax, ay, az, v_grid, f, my_raw_e);
+                    atomicAdd(&ws->p_node[r][0], f[0]);
+                    atomicAdd(&ws->p_node[r][1], f[1]);
+                    atomicAdd(&ws->p_node[r][2], f[2]);
+                    atomicAdd(&ws->o_node[r][0], dy*f[2] - dz*f[1]);
+                    atomicAdd(&ws->o_node[r][1], dz*f[0] - dx*f[2]);
+                    atomicAdd(&ws->o_node[r][2], dx*f[1] - dy*f[0]);
+                }
+            }
+            __syncwarp();
+
+            // ---- 3. Parallel Vina intra-ligand pair evaluation (contiguous chunk per lane) ----
+            if (p_begin < p_end) {
+                int cur_ra = -1, cur_rb = -1;
+                float pra_x=0,pra_y=0,pra_z=0, ora_x=0,ora_y=0,ora_z=0;
+                float prb_x=0,prb_y=0,prb_z=0, orb_x=0,orb_y=0,orb_z=0;
+                float roa_x=0,roa_y=0,roa_z=0, rob_x=0,rob_y=0,rob_z=0;
+                for (int p = p_begin; p < p_end; ++p) {
+                    IntraPair ip = s_pairs[p];
+                    int ra = (int)s_atom_rigid[ip.a], rb = (int)s_atom_rigid[ip.b];
+                    if (ra != cur_ra || rb != cur_rb) {
+                        if (cur_ra >= 0) {
+                            if (pra_x != 0.0f || pra_y != 0.0f || pra_z != 0.0f) {
+                                atomicAdd(&ws->p_node[cur_ra][0], -pra_x);
+                                atomicAdd(&ws->p_node[cur_ra][1], -pra_y);
+                                atomicAdd(&ws->p_node[cur_ra][2], -pra_z);
+                                atomicAdd(&ws->o_node[cur_ra][0], -ora_x);
+                                atomicAdd(&ws->o_node[cur_ra][1], -ora_y);
+                                atomicAdd(&ws->o_node[cur_ra][2], -ora_z);
+                                atomicAdd(&ws->p_node[cur_rb][0],  prb_x);
+                                atomicAdd(&ws->p_node[cur_rb][1],  prb_y);
+                                atomicAdd(&ws->p_node[cur_rb][2],  prb_z);
+                                atomicAdd(&ws->o_node[cur_rb][0],  orb_x);
+                                atomicAdd(&ws->o_node[cur_rb][1],  orb_y);
+                                atomicAdd(&ws->o_node[cur_rb][2],  orb_z);
+                            }
+                        }
+                        cur_ra=ra; cur_rb=rb;
+                        pra_x=pra_y=pra_z=ora_x=ora_y=ora_z=0.0f;
+                        prb_x=prb_y=prb_z=orb_x=orb_y=orb_z=0.0f;
+                        roa_x=ws->r_orig[ra][0]; roa_y=ws->r_orig[ra][1]; roa_z=ws->r_orig[ra][2];
+                        rob_x=ws->r_orig[rb][0]; rob_y=ws->r_orig[rb][1]; rob_z=ws->r_orig[rb][2];
+                    }
+                    float ax=ws->coords[ip.a][0], ay=ws->coords[ip.a][1], az=ws->coords[ip.a][2];
+                    float bx=ws->coords[ip.b][0], by=ws->coords[ip.b][1], bz=ws->coords[ip.b][2];
+                    float rx=bx-ax, ry=by-ay, rz=bz-az;
+                    float r2=rx*rx+ry*ry+rz*rz;
+                    if (r2 < VINA_CUTOFF_SQ) {
+                        float fp[3];
+                        my_e += eval_vina_pair_lut_acc(r2, ip.r_opt, ip.flags, v_intra, rx, ry, rz, s_dlut, fp, my_raw_e);
+                        pra_x+=fp[0]; pra_y+=fp[1]; pra_z+=fp[2];
+                        float dax=ax-roa_x, day=ay-roa_y, daz=az-roa_z;
+                        ora_x+=day*fp[2]-daz*fp[1]; ora_y+=daz*fp[0]-dax*fp[2]; ora_z+=dax*fp[1]-day*fp[0];
+                        prb_x+=fp[0]; prb_y+=fp[1]; prb_z+=fp[2];
+                        float dbx=bx-rob_x, dby=by-rob_y, dbz=bz-rob_z;
+                        orb_x+=dby*fp[2]-dbz*fp[1]; orb_y+=dbz*fp[0]-dbx*fp[2]; orb_z+=dbx*fp[1]-dby*fp[0];
+                    }
+                }
+                if (cur_ra >= 0 && (pra_x != 0.0f || pra_y != 0.0f || pra_z != 0.0f)) {
+                    atomicAdd(&ws->p_node[cur_ra][0], -pra_x);
+                    atomicAdd(&ws->p_node[cur_ra][1], -pra_y);
+                    atomicAdd(&ws->p_node[cur_ra][2], -pra_z);
+                    atomicAdd(&ws->o_node[cur_ra][0], -ora_x);
+                    atomicAdd(&ws->o_node[cur_ra][1], -ora_y);
+                    atomicAdd(&ws->o_node[cur_ra][2], -ora_z);
+                    atomicAdd(&ws->p_node[cur_rb][0],  prb_x);
+                    atomicAdd(&ws->p_node[cur_rb][1],  prb_y);
+                    atomicAdd(&ws->p_node[cur_rb][2],  prb_z);
+                    atomicAdd(&ws->o_node[cur_rb][0],  orb_x);
+                    atomicAdd(&ws->o_node[cur_rb][1],  orb_y);
+                    atomicAdd(&ws->o_node[cur_rb][2],  orb_z);
+                }
+            }
+            __syncwarp();
+
+            // ---- 4. Reduce energy + backward rigid-tree torque sweep ----
+            float eval_e = warp_sum32(my_e);
+            float eval_raw_e = warp_sum32(my_raw_e);
+            if (lane == 0) {
+                for (int r = nr - 1; r >= 1; --r) {
+                    int par = s_parent[r];
+                    float ppx=ws->p_node[r][0], ppy=ws->p_node[r][1], ppz=ws->p_node[r][2];
+                    ws->p_node[par][0]+=ppx; ws->p_node[par][1]+=ppy; ws->p_node[par][2]+=ppz;
+                    float dx=ws->r_orig[r][0]-ws->r_orig[par][0];
+                    float dy=ws->r_orig[r][1]-ws->r_orig[par][1];
+                    float dz=ws->r_orig[r][2]-ws->r_orig[par][2];
+                    ws->o_node[par][0]+=ws->o_node[r][0]+(dy*ppz-dz*ppy);
+                    ws->o_node[par][1]+=ws->o_node[r][1]+(dz*ppx-dx*ppz);
+                    ws->o_node[par][2]+=ws->o_node[r][2]+(dx*ppy-dy*ppx);
+                }
+                ws->g_eval[0]=ws->p_node[0][0]; ws->g_eval[1]=ws->p_node[0][1]; ws->g_eval[2]=ws->p_node[0][2];
+                ws->g_eval[3]=ws->o_node[0][0]; ws->g_eval[4]=ws->o_node[0][1]; ws->g_eval[5]=ws->o_node[0][2];
+                for (int r = 1; r < nr; ++r)
+                    ws->g_eval[6+r-1]=ws->o_node[r][0]*ws->r_axis[r][0]+ws->o_node[r][1]*ws->r_axis[r][1]+ws->o_node[r][2]*ws->r_axis[r][2];
+            }
+            __syncwarp();
+
+            // ---- 5. Warp-distributed L-BFGS(M=8) + Armijo Line Search ----
+            bool bfgs_finished = false;
+            if (state == 0) {
+                l_cnt=0; l_head=0; l_gamma=1.0f;
+                f_orig=eval_e; f0=eval_e; f_orig_raw=eval_raw_e; f0_raw=eval_raw_e;
+                for (int i = lane; i < 7 + nt; i += 32) ws->x_orig[i] = ws->x[i];
+                float my_pg = 0.0f;
+                if (i0 < D) { g0 = ws->g_eval[i0]; p0 = -g0; ws->p_dir[i0] = p0; my_pg -= g0 * g0; }
+                if (HAS_HI && i1 < D) { g1 = ws->g_eval[i1]; p1 = -g1; ws->p_dir[i1] = p1; my_pg -= g1 * g1; }
+                pg = warp_sum32(my_pg);
+                __syncwarp();
+                bfgs_step=0; ls_tr=0; alpha=1.0f;
+                conf_inc_w(ws->x, ws->p_dir, alpha, ws->x_eval);
+                state=1;
+            } else {
+                bool ls_done = (eval_e - f0 < 1e-4f * alpha * pg) || (ls_tr + 1 >= ls_trials);
+                if (!ls_done) {
+                    ls_tr++; alpha *= 0.5f;
+                    conf_inc_w(ws->x, ws->p_dir, alpha, ws->x_eval);
+                } else {
+                    float df = f0 - eval_e;
+                    f0 = eval_e; f0_raw = eval_raw_e;
+                    for (int i = lane; i < 7 + nt; i += 32) ws->x[i] = ws->x_eval[i];
+                    int slot = l_head;
+                    float my_sy = 0.0f, my_yy = 0.0f, my_gg = 0.0f;
+                    if (i0 < D) {
+                        float ge = ws->g_eval[i0], si = alpha * p0, yi = ge - g0;
+                        ls0[slot] = si; ly0[slot] = yi;
+                        my_sy += si * yi; my_yy += yi * yi;
+                        g0 = ge; my_gg += ge * ge;
+                    }
+                    if (HAS_HI && i1 < D) {
+                        float ge = ws->g_eval[i1], si = alpha * p1, yi = ge - g1;
+                        ls1[slot] = si; ly1[slot] = yi;
+                        my_sy += si * yi; my_yy += yi * yi;
+                        g1 = ge; my_gg += ge * ge;
+                    }
+                    float sy = warp_sum32(my_sy), yy = warp_sum32(my_yy), gg = warp_sum32(my_gg);
+                    if (gg < 1e-8f || (bfgs_step >= min_bfgs_it && df >= 0.0f && df < bfgs_df_tol) || (bfgs_step + 1 >= bfgs_max_it)) {
+                        bfgs_finished = true;
+                    } else {
+                        if (sy >= EPS_FL && yy > EPS_FL) {
+                            l_rho[slot] = 1.0f / sy; l_gamma = sy / yy;
+                            l_head = (l_head + 1) % LBFGS_M; if (l_cnt < LBFGS_M) l_cnt++;
+                        }
+                        float q0 = g0, q1 = g1, a_hist[LBFGS_M];
+                        for (int k = 0; k < l_cnt; ++k) {
+                            int idx = (l_head - 1 - k + LBFGS_M) % LBFGS_M;
+                            float my_sq = (i0 < D ? ls0[idx] * q0 : 0.0f) + ((HAS_HI && i1 < D) ? ls1[idx] * q1 : 0.0f);
+                            float ak = l_rho[idx] * warp_sum32(my_sq);
+                            a_hist[k] = ak;
+                            if (i0 < D) q0 -= ak * ly0[idx];
+                            if (HAS_HI && i1 < D) q1 -= ak * ly1[idx];
+                        }
+                        q0 *= l_gamma; q1 *= l_gamma;
+                        for (int k = l_cnt - 1; k >= 0; --k) {
+                            int idx = (l_head - 1 - k + LBFGS_M) % LBFGS_M;
+                            float my_yq = (i0 < D ? ly0[idx] * q0 : 0.0f) + ((HAS_HI && i1 < D) ? ly1[idx] * q1 : 0.0f);
+                            float diff = a_hist[k] - l_rho[idx] * warp_sum32(my_yq);
+                            if (i0 < D) q0 += ls0[idx] * diff;
+                            if (HAS_HI && i1 < D) q1 += ls1[idx] * diff;
+                        }
+                        p0 = -q0; p1 = -q1;
+                        float my_pg = (i0 < D ? p0 * g0 : 0.0f) + ((HAS_HI && i1 < D) ? p1 * g1 : 0.0f);
+                        pg = warp_sum32(my_pg);
+                        if (pg >= 0.0f) { p0 = -g0; p1 = -g1; pg = -gg; }
+                        if (i0 < D) ws->p_dir[i0] = p0;
+                        if (HAS_HI && i1 < D) ws->p_dir[i1] = p1;
+                        __syncwarp();
+                        bfgs_step++; ls_tr = 0; alpha = 1.0f;
+                        conf_inc_w(ws->x, ws->p_dir, alpha, ws->x_eval);
+                    }
+                }
+            }
+
+            // ---- 6. Metropolis Accept/Reject, Polish Trigger & Spatial Pruning ----
+            if (bfgs_finished) {
+                if (f0 > f_orig) {
+                    f0 = f_orig; f0_raw = f_orig_raw;
+                    for (int i = lane; i < 7 + nt; i += 32) ws->x[i] = ws->x_orig[i];
+                    __syncwarp();
+                }
+                auto check_prune_w = [&]() -> bool {
+                    if (!lig_best_arr || best_e > 1e20f) return false;
+                    int pruned = 0;
+                    if (lane == 0) {
+                        int oct = ((ws->best_conf[0] >= box_cx) ? 1 : 0) | ((ws->best_conf[1] >= box_cy) ? 2 : 0) | ((ws->best_conf[2] >= box_cz) ? 4 : 0);
+                        if (mid_step1 > 0 && mc_step == mid_step1 && prune_margin1 > 0.0f) {
+                            float g_best = ord_to_float(__ldcg(&lig_best_arr[0]));
+                            float o_best = ord_to_float(__ldcg(&lig_best_arr[1 + oct]));
+                            if ((o_best < 1e19f && best_e > o_best + prune_margin1) || (g_best < 1e19f && best_e > g_best + 2.0f * prune_margin1))
+                                pruned = 1;
+                        }
+                        if (!pruned && mid_step2 > 0 && mc_step == mid_step2 && prune_margin2 > 0.0f) {
+                            float g_best = ord_to_float(__ldcg(&lig_best_arr[0]));
+                            float o_best = ord_to_float(__ldcg(&lig_best_arr[1 + oct]));
+                            if ((o_best < 1e19f && best_e > o_best + prune_margin2) || (g_best < 1e19f && best_e > g_best + 2.0f * prune_margin2))
+                                pruned = 1;
+                        }
+                    }
+                    return __shfl_sync(0xffffffffu, pruned, 0) != 0;
+                };
+
+                if (phase == 0) {
+                    float cur_T = temp_final;
+                    if (temp_init > temp_final && mc_step < anneal_steps) {
+                        float frac = (float)mc_step / (float)anneal_steps;
+                        cur_T = temp_init + (temp_final - temp_init) * frac;
+                    }
+                    int acc_i = 0;
+                    if (lane == 0) {
+                        bool acc = (mc_step == 0) || (f0 < cur_e) || (curand_uniform(&rng) < __expf((cur_e - f0) / cur_T));
+                        acc_i = acc ? 1 : 0;
+                    }
+                    bool accepted = (__shfl_sync(0xffffffffu, acc_i, 0) != 0);
+                    bool trig_pol = false;
+                    if (accepted) {
+                        cur_e = f0;
+                        for (int i = lane; i < 7 + nt; i += 32) ws->cur_conf[i] = ws->x[i];
+                        __syncwarp();
+                        bool past_warm = (pol_start <= 0) || (mc_step >= pol_start) || (mc_step + 1 >= eff_depth);
+                        if (past_warm && cur_e < best_e && (polish_raw_margin <= 0.0f || mc_step == 0 || f0_raw < best_e + polish_raw_margin))
+                            trig_pol = true;
+                    }
+                    if (!trig_pol && (mc_step + 1 >= eff_depth || (mid_step1 > 0 && mc_step + 1 == mid_step1)) && best_e > 1e20f) {
+                        trig_pol = true;
+                    }
+                    if (trig_pol) {
+                        phase=1; v_intra=1000.0f; v_grid=1000.0f; bfgs_max_it=n_pol;
+                        for (int i = lane; i < 7 + nt; i += 32) { float v = ws->cur_conf[i]; ws->x[i]=v; ws->x_eval[i]=v; }
+                        __syncwarp();
+                        state=0;
+                    } else {
+                        mc_step++;
+                        if (mc_step < eff_depth && !check_prune_w()) {
+                            v_intra=10.0f; v_grid=v_grid_exp; bfgs_max_it=n_exp;
+                            mutate_into_x_w(mc_step);
+                            for (int i = lane; i < 7 + nt; i += 32) ws->x_eval[i] = ws->x[i];
+                            __syncwarp();
+                            state=0;
+                        } else state=2;
+                    }
+                } else {
+                    cur_e = f0;
+                    for (int i = lane; i < 7 + nt; i += 32) ws->cur_conf[i] = ws->x[i];
+                    if (f0 < best_e) {
+                        best_e = f0;
+                        for (int i = lane; i < 7 + nt; i += 32) ws->best_conf[i] = ws->x[i];
+                        __syncwarp();
+                        if (lane == 0 && lig_best_arr) {
+                            int eo = float_to_ord(best_e);
+                            atomicMin(&lig_best_arr[0], eo);
+                            int oct = ((ws->best_conf[0] >= box_cx) ? 1 : 0) | ((ws->best_conf[1] >= box_cy) ? 2 : 0) | ((ws->best_conf[2] >= box_cz) ? 4 : 0);
+                            atomicMin(&lig_best_arr[1 + oct], eo);
+                        }
+                    } else {
+                        __syncwarp();
+                    }
+                    phase=0; mc_step++;
+                    if (mc_step < eff_depth && !check_prune_w()) {
+                        v_intra=10.0f; v_grid=v_grid_exp; bfgs_max_it=n_exp;
+                        mutate_into_x_w(mc_step);
+                        for (int i = lane; i < 7 + nt; i += 32) ws->x_eval[i] = ws->x[i];
+                        __syncwarp();
+                        state=0;
+                    } else state=2;
+                }
+            }
+        }
+
+        // Write completed chain and steal next chain from global ligand queue
+        size_t gchain = (size_t)lig_idx * (size_t)chains_per_lig + (size_t)chain_local;
+        if (lane == 0) out_energies[gchain] = best_e;
+        float* dst = out_confs + gchain * (7 + MAX_T);
+        for (int i = lane; i < 7 + nt; i += 32) dst[i] = ws->best_conf[i];
+        if (lane == 0) chain_local = atomicAdd(&g_lig_next_chain[lig_idx], 1);
+        chain_local = __shfl_sync(0xffffffffu, chain_local, 0);
+    }
+}
+
+// ============================================================================
+// PART 2: FAST GPU POOLED CLUSTERING (WARP-PARALLEL RMSD + NO-CLASH FILTER)
+// ============================================================================
 template<int MAX_A, int MAX_T, int MAX_R, int MAX_CAND>
 __global__ void cluster_and_expand_accurate_kernel(
     const LigandDesc* __restrict__ lig_descs, const float* __restrict__ all_local_xyz,
@@ -591,6 +1210,7 @@ __global__ void cluster_and_expand_accurate_kernel(
     const float* __restrict__ all_rel_origin, const float* __restrict__ all_rel_axis, const int* __restrict__ all_heavy_idx,
     const float* __restrict__ cand_energies, const float* __restrict__ cand_confs,
     int n_ligands, int n_seed_groups, int cands_per_group, int max_modes, float min_rmsd_sq, float energy_range,
+    int no_clash,
     int* __restrict__ out_group_counts, float* __restrict__ out_vina, float* __restrict__ out_centers,
     float* __restrict__ out_heavy_xyz, int* __restrict__ out_cand_idx, int* __restrict__ out_cluster_sizes
 ) {
@@ -603,6 +1223,9 @@ __global__ void cluster_and_expand_accurate_kernel(
     __shared__ float s_rel_orig[MAX_R][3], s_rel_axis[MAX_R][3];
     __shared__ float s_e[MAX_CAND];
     __shared__ int s_ord[MAX_CAND], s_n_valid;
+    __shared__ float s_cur_h[MAX_A][3];
+    __shared__ int s_match_k;
+
     if (tid == 0) s_desc = lig_descs[lig_idx];
     __syncthreads();
     int na = s_desc.n_atoms, nh = s_desc.n_heavy, nr = s_desc.n_rigid;
@@ -622,6 +1245,7 @@ __global__ void cluster_and_expand_accurate_kernel(
     size_t cand_base = (size_t)grp_id * (size_t)cands_per_group;
     for (int i = tid; i < nc; i += blockDim.x) { s_e[i] = cand_energies[cand_base + i]; s_ord[i] = i; }
     __syncthreads();
+
     if (tid == 0) {
         int nv = 0; float min_e = 1e30f;
         for (int i = 0; i < nc; ++i) if (s_e[i] < 1e20f) { s_ord[nv++] = i; if (s_e[i] < min_e) min_e = s_e[i]; }
@@ -633,17 +1257,27 @@ __global__ void cluster_and_expand_accurate_kernel(
             }
         }
         int nv2 = 0;
-        for (int i = 0; i < nv; ++i) { if (s_e[s_ord[i]] <= min_e + energy_range) nv2++; else break; }
+        for (int i = 0; i < nv; ++i) {
+            float ev = s_e[s_ord[i]];
+            if (ev > min_e + energy_range) break;
+            if (no_clash && min_e <= 0.0f && ev > 0.0f && nv2 > 0) break;
+            nv2++;
+        }
         s_n_valid = nv2;
     }
     __syncthreads();
     int nv = s_n_valid;
     if (nv == 0) { if (tid == 0) out_group_counts[grp_id] = 0; return; }
-    if (tid == 0) {
-        float coords[MAX_A][3], r_orig[MAX_R][3], r_axis[MAX_R][3], r_quat[MAX_R][4], R_cur[9], R_par[9];
-        size_t out_base = (size_t)grp_id * (size_t)max_modes;
-        int n_kept = 0;
-        for (int ci = 0; ci < nv; ++ci) {
+
+    size_t out_base = (size_t)grp_id * (size_t)max_modes;
+    float thresh_sum = min_rmsd_sq * (float)nh;
+    int n_kept = 0;
+    float coords[MAX_A][3], r_orig[MAX_R][3], r_axis[MAX_R][3], r_quat[MAX_R][4], R_cur[9], R_par[9];
+
+    // Fast path when min_rmsd_sq <= 0 (pure parallel expand without O(N^2) dedup!)
+    if (min_rmsd_sq <= 0.0f) {
+        int lim = (nv < max_modes) ? nv : max_modes;
+        for (int ci = tid; ci < lim; ci += blockDim.x) {
             int idx = s_ord[ci];
             const float* conf = cand_confs + (cand_base + idx) * (7 + MAX_T);
             r_orig[0][0]=conf[0]; r_orig[0][1]=conf[1]; r_orig[0][2]=conf[2];
@@ -674,40 +1308,521 @@ __global__ void cluster_and_expand_accurate_kernel(
                     coords[a][2]=r_orig[r][2]+R_cur[6]*lx+R_cur[7]*ly+R_cur[8]*lz;
                 }
             }
-            int match_k = -1;
-            for (int k = 0; k < n_kept; ++k) {
-                const float* prev = out_heavy_xyz + (out_base + k) * (size_t)MAX_A * 3;
-                float sum_d2 = 0.0f;
-                for (int h = 0; h < nh; ++h) {
-                    int a = s_hidx[h];
-                    float dx=coords[a][0]-prev[3*h+0], dy=coords[a][1]-prev[3*h+1], dz=coords[a][2]-prev[3*h+2];
-                    sum_d2 += dx*dx + dy*dy + dz*dz;
-                }
-                if (sum_d2 < min_rmsd_sq * (float)nh) { match_k = k; break; }
-            }
-            if (match_k >= 0) {
-                if (out_cluster_sizes) out_cluster_sizes[out_base + match_k] += 1;
-                continue;
-            }
-            if (n_kept >= max_modes) continue;
-            size_t slot = out_base + n_kept;
+            size_t slot = out_base + ci;
             out_vina[slot] = s_e[idx];
             if (out_cand_idx) out_cand_idx[slot] = (int)(cand_base + idx);
             if (out_cluster_sizes) out_cluster_sizes[slot] = 1;
-            float cx=0.0f, cy=0.0f, cz=0.0f;
+            float cx=0, cy=0, cz=0;
             for (int a = 0; a < na; ++a) { cx+=coords[a][0]; cy+=coords[a][1]; cz+=coords[a][2]; }
             out_centers[3*slot+0]=cx/(float)na; out_centers[3*slot+1]=cy/(float)na; out_centers[3*slot+2]=cz/(float)na;
             float* dst = out_heavy_xyz + slot * (size_t)MAX_A * 3;
             for (int h = 0; h < nh; ++h) {
                 int a = s_hidx[h]; dst[3*h+0]=coords[a][0]; dst[3*h+1]=coords[a][1]; dst[3*h+2]=coords[a][2];
             }
+        }
+        if (tid == 0) out_group_counts[grp_id] = lim;
+        return;
+    }
+
+    // Parallelized RMSD clustering: tid 0 expands candidate, all 64 threads check k < n_kept in parallel!
+    for (int ci = 0; ci < nv; ++ci) {
+        if (n_kept >= max_modes && !out_cluster_sizes) break;
+        if (tid == 0) {
+            int idx = s_ord[ci];
+            const float* conf = cand_confs + (cand_base + idx) * (7 + MAX_T);
+            r_orig[0][0]=conf[0]; r_orig[0][1]=conf[1]; r_orig[0][2]=conf[2];
+            r_quat[0][0]=conf[3]; r_quat[0][1]=conf[4]; r_quat[0][2]=conf[5]; r_quat[0][3]=conf[6];
+            quat_to_rotmat(r_quat[0], R_cur);
+            for (int a = s_abeg[0]; a < s_aend[0]; ++a) {
+                float lx=s_local_xyz[a][0], ly=s_local_xyz[a][1], lz=s_local_xyz[a][2];
+                coords[a][0]=r_orig[0][0]+R_cur[0]*lx+R_cur[1]*ly+R_cur[2]*lz;
+                coords[a][1]=r_orig[0][1]+R_cur[3]*lx+R_cur[4]*ly+R_cur[5]*lz;
+                coords[a][2]=r_orig[0][2]+R_cur[6]*lx+R_cur[7]*ly+R_cur[8]*lz;
+            }
+            for (int r = 1; r < nr; ++r) {
+                int par = s_parent[r]; quat_to_rotmat(r_quat[par], R_par);
+                float rox=s_rel_orig[r][0], roy=s_rel_orig[r][1], roz=s_rel_orig[r][2];
+                r_orig[r][0]=r_orig[par][0]+R_par[0]*rox+R_par[1]*roy+R_par[2]*roz;
+                r_orig[r][1]=r_orig[par][1]+R_par[3]*rox+R_par[4]*roy+R_par[5]*roz;
+                r_orig[r][2]=r_orig[par][2]+R_par[6]*rox+R_par[7]*roy+R_par[8]*roz;
+                float rax=s_rel_axis[r][0], ray=s_rel_axis[r][1], raz=s_rel_axis[r][2];
+                r_axis[r][0]=R_par[0]*rax+R_par[1]*ray+R_par[2]*raz;
+                r_axis[r][1]=R_par[3]*rax+R_par[4]*ray+R_par[5]*raz;
+                r_axis[r][2]=R_par[6]*rax+R_par[7]*ray+R_par[8]*raz;
+                float dq[4]; axis_angle_to_quat(r_axis[r], conf[7+r-1], dq);
+                quat_mul(dq, r_quat[par], r_quat[r]); quat_norm(r_quat[r]); quat_to_rotmat(r_quat[r], R_cur);
+                for (int a = s_abeg[r]; a < s_aend[r]; ++a) {
+                    float lx=s_local_xyz[a][0], ly=s_local_xyz[a][1], lz=s_local_xyz[a][2];
+                    coords[a][0]=r_orig[r][0]+R_cur[0]*lx+R_cur[1]*ly+R_cur[2]*lz;
+                    coords[a][1]=r_orig[r][1]+R_cur[3]*lx+R_cur[4]*ly+R_cur[5]*lz;
+                    coords[a][2]=r_orig[r][2]+R_cur[6]*lx+R_cur[7]*ly+R_cur[8]*lz;
+                }
+            }
+            for (int h = 0; h < nh; ++h) {
+                int a = s_hidx[h];
+                s_cur_h[h][0]=coords[a][0]; s_cur_h[h][1]=coords[a][1]; s_cur_h[h][2]=coords[a][2];
+            }
+            s_match_k = 1000000;
+        }
+        __syncthreads();
+
+        // All 64 threads check k in [0, n_kept) in parallel!
+        for (int k = tid; k < n_kept; k += blockDim.x) {
+            const float* prev = out_heavy_xyz + (out_base + k) * (size_t)MAX_A * 3;
+            float sum_d2 = 0.0f;
+            for (int h = 0; h < nh; ++h) {
+                float dx = s_cur_h[h][0] - prev[3*h+0];
+                float dy = s_cur_h[h][1] - prev[3*h+1];
+                float dz = s_cur_h[h][2] - prev[3*h+2];
+                sum_d2 += dx*dx + dy*dy + dz*dz;
+            }
+            if (sum_d2 < thresh_sum) atomicMin(&s_match_k, k);
+        }
+        __syncthreads();
+
+        int mk = s_match_k;
+        if (mk < n_kept) {
+            if (tid == 0 && out_cluster_sizes) out_cluster_sizes[out_base + mk] += 1;
+        } else if (n_kept < max_modes) {
+            size_t slot = out_base + n_kept;
+            float* dst = out_heavy_xyz + slot * (size_t)MAX_A * 3;
+            for (int h = tid; h < nh; h += blockDim.x) {
+                dst[3*h+0]=s_cur_h[h][0]; dst[3*h+1]=s_cur_h[h][1]; dst[3*h+2]=s_cur_h[h][2];
+            }
+            if (tid == 0) {
+                int idx = s_ord[ci];
+                out_vina[slot] = s_e[idx];
+                if (out_cand_idx) out_cand_idx[slot] = (int)(cand_base + idx);
+                if (out_cluster_sizes) out_cluster_sizes[slot] = 1;
+                float cx=0, cy=0, cz=0;
+                for (int h = 0; h < nh; ++h) { cx+=s_cur_h[h][0]; cy+=s_cur_h[h][1]; cz+=s_cur_h[h][2]; }
+                out_centers[3*slot+0]=cx/(float)nh; out_centers[3*slot+1]=cy/(float)nh; out_centers[3*slot+2]=cz/(float)nh;
+            }
             n_kept++;
         }
-        out_group_counts[grp_id] = n_kept;
+        __syncthreads();
+    }
+    if (tid == 0) out_group_counts[grp_id] = n_kept;
+}
+
+// ============================================================================
+// PART 3: WARP-PARALLEL FUSED CUDA STAGE-4 TORSION-TREE REFINER
+// Exact analytical Vina grid + intra + smooth GenScore MDN + PB steric wall!
+// 1 block (32 threads = 1 warp) per pose -> ~1.5 ms for all 50 cosine-Adam steps!
+// ============================================================================
+__device__ __forceinline__ float warp_reduce_sum(float v) {
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffff, v, off);
+    return v;
+}
+
+template<int MAX_A, int MAX_T, int MAX_R, int MAX_P>
+__global__ void refine_genscore_vina_cuda_kernel(
+    const VinaGridDesc gd,
+    const LigandDesc* __restrict__ lig_descs,
+    const float* __restrict__ all_local_xyz, const uint8_t* __restrict__ all_xs,
+    const int* __restrict__ all_rigid_parent, const int* __restrict__ all_atom_begin, const int* __restrict__ all_atom_end,
+    const float* __restrict__ all_rel_origin, const float* __restrict__ all_rel_axis,
+    const int* __restrict__ all_heavy_idx, const IntraPair* __restrict__ all_pairs,
+    const float* __restrict__ lig_hrad,
+    const float* __restrict__ rec_xyz, const float* __restrict__ rec_rad, int n_rec,
+    const float* __restrict__ pocket_pos, int n_res, int max_res_atoms,
+    const float* __restrict__ all_pi, const float* __restrict__ all_sigma, const float* __restrict__ all_mu,
+    const int* __restrict__ pose_mdn_off, int n_gauss,
+    const int* __restrict__ pose_lig_idx,
+    const float* __restrict__ init_confs,
+    int n_poses,
+    float lambda_vina, int n_steps, float lr_base,
+    float max_trans, float max_rot, float max_tors,
+    float clash_ratio, float clash_weight,
+    float* __restrict__ out_confs,
+    float* __restrict__ out_heavy_xyz,
+    float* __restrict__ out_vina
+) {
+    int p_idx = blockIdx.x;
+    if (p_idx >= n_poses) return;
+    int lane = threadIdx.x; // 0..31
+
+    __shared__ LigandDesc s_desc;
+    __shared__ float s_local_xyz[MAX_A][3];
+    __shared__ uint8_t s_xs[MAX_A], s_atom_rigid[MAX_A];
+    __shared__ int s_parent[MAX_R], s_abeg[MAX_R], s_aend[MAX_R], s_hidx[MAX_A];
+    __shared__ float s_rel_orig[MAX_R][3], s_rel_axis[MAX_R][3];
+    __shared__ float s_lrad[MAX_A];
+    __shared__ IntraPair s_pairs[MAX_P];
+    __shared__ float2 s_dlut[DLUT_N];
+
+    __shared__ float s_coords[MAX_A][3];
+    __shared__ float s_grad_a[MAX_A][3];
+    __shared__ float s_r_orig[MAX_R][3];
+    __shared__ float s_r_axis[MAX_R][3];
+    __shared__ float s_delta[6 + MAX_T];
+    __shared__ float s_best_delta[6 + MAX_T];
+    __shared__ float s_m[6 + MAX_T], s_v[6 + MAX_T];
+    __shared__ float s_t0[3], s_q0[4], s_th0[MAX_T > 0 ? MAX_T : 1];
+    __shared__ float s_best_loss, s_best_vina, s_v_init;
+
+    int lig_idx = pose_lig_idx[p_idx];
+    if (lane == 0) s_desc = lig_descs[lig_idx];
+    for (int i = lane; i < DLUT_N; i += 32) {
+        float d = DLUT_MIN + (float)i * (1.0f / DLUT_INV_STEP);
+        float g1 = __expf(-4.0f * d * d), dm3 = d - 3.0f, g2 = __expf(-0.25f * dm3 * dm3);
+        s_dlut[i].x = W_GAUSS1 * g1 + W_GAUSS2 * g2;
+        s_dlut[i].y = W_GAUSS1 * (-8.0f * d * g1) + W_GAUSS2 * (-0.5f * dm3 * g2);
+    }
+    __syncwarp();
+
+    int na = s_desc.n_atoms, nh = s_desc.n_heavy, nr = s_desc.n_rigid, nt = nr - 1, np = s_desc.n_pairs;
+    int D = 6 + nt;
+    if (na <= 0 || na > MAX_A || nr <= 0 || nr > MAX_R || nt > MAX_T || np > MAX_P) return;
+
+    for (int i = lane; i < na; i += 32) {
+        int g = s_desc.atom_off + i;
+        s_local_xyz[i][0]=all_local_xyz[3*g+0]; s_local_xyz[i][1]=all_local_xyz[3*g+1]; s_local_xyz[i][2]=all_local_xyz[3*g+2];
+        s_xs[i]=all_xs[g];
+    }
+    for (int h = lane; h < nh; h += 32) {
+        s_hidx[h] = all_heavy_idx[s_desc.heavy_off + h];
+        s_lrad[h] = lig_hrad[lig_idx * MAX_A + h];
+    }
+    for (int r = lane; r < nr; r += 32) {
+        int g = s_desc.rigid_off + r;
+        s_parent[r]=all_rigid_parent[g]; int ab=all_atom_begin[g], ae=all_atom_end[g];
+        s_abeg[r]=ab; s_aend[r]=ae;
+        s_rel_orig[r][0]=all_rel_origin[3*g+0]; s_rel_orig[r][1]=all_rel_origin[3*g+1]; s_rel_orig[r][2]=all_rel_origin[3*g+2];
+        s_rel_axis[r][0]=all_rel_axis[3*g+0];   s_rel_axis[r][1]=all_rel_axis[3*g+1];   s_rel_axis[r][2]=all_rel_axis[3*g+2];
+        for (int a = ab; a < ae; ++a) s_atom_rigid[a]=(uint8_t)r;
+    }
+    for (int p = lane; p < np; p += 32) s_pairs[p]=all_pairs[s_desc.pair_off+p];
+
+    const float* ic = init_confs + (size_t)p_idx * (7 + MAX_T);
+    if (lane == 0) {
+        s_t0[0]=ic[0]; s_t0[1]=ic[1]; s_t0[2]=ic[2];
+        s_q0[0]=ic[3]; s_q0[1]=ic[4]; s_q0[2]=ic[5]; s_q0[3]=ic[6];
+        quat_norm(s_q0);
+        for (int t = 0; t < nt; ++t) s_th0[t] = ic[7 + t];
+        s_best_loss = 1e30f; s_best_vina = 1e30f; s_v_init = 1e30f;
+    }
+    for (int i = lane; i < D; i += 32) { s_delta[i]=0.0f; s_best_delta[i]=0.0f; s_m[i]=0.0f; s_v[i]=0.0f; }
+    __syncwarp();
+
+    size_t mdn_base = (size_t)pose_mdn_off[p_idx];
+    const float* pi_p = all_pi + mdn_base;
+    const float* sig_p = all_sigma + mdn_base;
+    const float* mu_p = all_mu + mdn_base;
+    const float beta_sm = 20.0f;
+    const float inv_beta_sm = 1.0f / 20.0f;
+
+    auto run_fk = [&](const float* del) {
+        if (lane == 0) {
+            float r_quat[MAX_R][4], R_cur[9], R_par[9], dq_r[4];
+            s_r_orig[0][0] = s_t0[0] + del[0];
+            s_r_orig[0][1] = s_t0[1] + del[1];
+            s_r_orig[0][2] = s_t0[2] + del[2];
+            rotvec_to_quat(del[3], del[4], del[5], dq_r);
+            quat_mul(dq_r, s_q0, r_quat[0]);
+            quat_norm(r_quat[0]);
+            quat_to_rotmat(r_quat[0], R_cur);
+            for (int a = s_abeg[0]; a < s_aend[0]; ++a) {
+                float lx=s_local_xyz[a][0], ly=s_local_xyz[a][1], lz=s_local_xyz[a][2];
+                s_coords[a][0]=s_r_orig[0][0]+R_cur[0]*lx+R_cur[1]*ly+R_cur[2]*lz;
+                s_coords[a][1]=s_r_orig[0][1]+R_cur[3]*lx+R_cur[4]*ly+R_cur[5]*lz;
+                s_coords[a][2]=s_r_orig[0][2]+R_cur[6]*lx+R_cur[7]*ly+R_cur[8]*lz;
+            }
+            for (int r = 1; r < nr; ++r) {
+                int par = s_parent[r];
+                quat_to_rotmat(r_quat[par], R_par);
+                float rox=s_rel_orig[r][0], roy=s_rel_orig[r][1], roz=s_rel_orig[r][2];
+                s_r_orig[r][0]=s_r_orig[par][0]+R_par[0]*rox+R_par[1]*roy+R_par[2]*roz;
+                s_r_orig[r][1]=s_r_orig[par][1]+R_par[3]*rox+R_par[4]*roy+R_par[5]*roz;
+                s_r_orig[r][2]=s_r_orig[par][2]+R_par[6]*rox+R_par[7]*roy+R_par[8]*roz;
+                float rax=s_rel_axis[r][0], ray=s_rel_axis[r][1], raz=s_rel_axis[r][2];
+                s_r_axis[r][0]=R_par[0]*rax+R_par[1]*ray+R_par[2]*raz;
+                s_r_axis[r][1]=R_par[3]*rax+R_par[4]*ray+R_par[5]*raz;
+                s_r_axis[r][2]=R_par[6]*rax+R_par[7]*ray+R_par[8]*raz;
+                float dq[4]; axis_angle_to_quat(s_r_axis[r], s_th0[r-1] + del[6+r-1], dq);
+                quat_mul(dq, r_quat[par], r_quat[r]); quat_norm(r_quat[r]); quat_to_rotmat(r_quat[r], R_cur);
+                for (int a = s_abeg[r]; a < s_aend[r]; ++a) {
+                    float lx=s_local_xyz[a][0], ly=s_local_xyz[a][1], lz=s_local_xyz[a][2];
+                    s_coords[a][0]=s_r_orig[r][0]+R_cur[0]*lx+R_cur[1]*ly+R_cur[2]*lz;
+                    s_coords[a][1]=s_r_orig[r][1]+R_cur[3]*lx+R_cur[4]*ly+R_cur[5]*lz;
+                    s_coords[a][2]=s_r_orig[r][2]+R_cur[6]*lx+R_cur[7]*ly+R_cur[8]*lz;
+                }
+            }
+        }
+        __syncwarp();
+    };
+
+    float beta1_pow = 1.0f, beta2_pow = 1.0f;
+
+    for (int step = 0; step <= n_steps; ++step) {
+        run_fk(s_delta);
+        for (int a = lane; a < na; a += 32) { s_grad_a[a][0]=0.0f; s_grad_a[a][1]=0.0f; s_grad_a[a][2]=0.0f; }
+        __syncwarp();
+
+        float my_vina = 0.0f, my_gs = 0.0f, my_clash = 0.0f, dummy_raw = 0.0f;
+
+        // 1. Vina receptor grid (exact, parallel over atoms)
+        for (int a = lane; a < na; a += 32) {
+            int xs = (int)s_xs[a];
+            if (xs < NUM_XS_TYPES) {
+                float f[3];
+                my_vina += eval_grid_pt_acc(gd, xs, s_coords[a][0], s_coords[a][1], s_coords[a][2], 1000.0f, f, dummy_raw);
+                s_grad_a[a][0] += lambda_vina * f[0];
+                s_grad_a[a][1] += lambda_vina * f[1];
+                s_grad_a[a][2] += lambda_vina * f[2];
+            }
+        }
+        __syncwarp();
+
+        // 2. Vina intra-ligand pairs (exact, parallel over pairs)
+        for (int p = lane; p < np; p += 32) {
+            IntraPair ip = s_pairs[p];
+            float rx = s_coords[ip.b][0] - s_coords[ip.a][0];
+            float ry = s_coords[ip.b][1] - s_coords[ip.a][1];
+            float rz = s_coords[ip.b][2] - s_coords[ip.a][2];
+            float r2 = rx*rx + ry*ry + rz*rz;
+            if (r2 < VINA_CUTOFF_SQ) {
+                float fp[3];
+                my_vina += eval_vina_pair_lut_acc(r2, ip.r_opt, ip.flags, 1000.0f, rx, ry, rz, s_dlut, fp, dummy_raw);
+                atomicAdd(&s_grad_a[ip.a][0], -lambda_vina * fp[0]);
+                atomicAdd(&s_grad_a[ip.a][1], -lambda_vina * fp[1]);
+                atomicAdd(&s_grad_a[ip.a][2], -lambda_vina * fp[2]);
+                atomicAdd(&s_grad_a[ip.b][0],  lambda_vina * fp[0]);
+                atomicAdd(&s_grad_a[ip.b][1],  lambda_vina * fp[1]);
+                atomicAdd(&s_grad_a[ip.b][2],  lambda_vina * fp[2]);
+            }
+        }
+
+        // 3. Smooth C^1 GenScore MDN potential + analytical radial forces (parallel over (h, res))
+        int tot_hr = nh * n_res;
+        for (int idx = lane; idx < tot_hr; idx += 32) {
+            int h = idx / n_res;
+            int j = idx - h * n_res;
+            int a_idx = s_hidx[h];
+            float hx = s_coords[a_idx][0], hy = s_coords[a_idx][1], hz = s_coords[a_idx][2];
+            const float* rp = pocket_pos + (size_t)j * max_res_atoms * 3;
+            float dmin = 1e20f;
+            int n_act = 0;
+            // First pass: find dmin and active count
+            for (int k = 0; k < max_res_atoms; ++k) {
+                float px = rp[3*k+0];
+                if (px > 1e3f) break; // padded atoms start here
+                n_act++;
+                float dx = hx - px, dy = hy - rp[3*k+1], dz = hz - rp[3*k+2];
+                float d = sqrtf(dx*dx + dy*dy + dz*dz + 1e-12f);
+                if (d < dmin) dmin = d;
+            }
+            if (dmin >= 5.15f || n_act == 0) continue; // >90% pairs skip immediately!
+
+            // Softmin(beta=20)
+            float sum_w = 0.0f;
+            for (int k = 0; k < n_act; ++k) {
+                float dx = hx - rp[3*k+0], dy = hy - rp[3*k+1], dz = hz - rp[3*k+2];
+                float d = sqrtf(dx*dx + dy*dy + dz*dz + 1e-12f);
+                sum_w += __expf(-beta_sm * (d - dmin));
+            }
+            float d_soft = dmin - inv_beta_sm * __logf(fmaxf(sum_w, 1e-30f));
+            if (d_soft >= 5.0f) continue;
+
+            // 30-Gaussian PDF and exact d(prob)/dd
+            size_t gbase = (size_t)idx * n_gauss;
+            float prob = 0.0f, dprob = 0.0f;
+            for (int g = 0; g < n_gauss; ++g) {
+                float pi_g = __ldg(pi_p + gbase + g);
+                float sig_g = __ldg(sig_p + gbase + g);
+                float mu_g = __ldg(mu_p + gbase + g);
+                float inv_s = 1.0f / sig_g;
+                float z = (d_soft - mu_g) * inv_s;
+                float pdf = (pi_g * inv_s * INV_SQRT_2PI) * __expf(-0.5f * z * z);
+                prob += pdf;
+                dprob += pdf * (-z * inv_s);
+            }
+
+            // C^1 smoothstep switching taper on [4.5, 5.0]
+            float w_tap = 1.0f, dw_tap = 0.0f;
+            if (d_soft > 4.5f) {
+                float t = (d_soft - 4.5f) * 2.0f; // / 0.5
+                w_tap = 1.0f - t * t * (3.0f - 2.0f * t);
+                dw_tap = -12.0f * t * (1.0f - t);
+            }
+            my_gs += -(prob * w_tap);
+            float dE_dd = -(dprob * w_tap + prob * dw_tap);
+            float inv_sw = 1.0f / fmaxf(sum_w, 1e-30f);
+
+            float gx = 0.0f, gy = 0.0f, gz = 0.0f;
+            for (int k = 0; k < n_act; ++k) {
+                float dx = hx - rp[3*k+0], dy = hy - rp[3*k+1], dz = hz - rp[3*k+2];
+                float d = sqrtf(dx*dx + dy*dy + dz*dz + 1e-12f);
+                float wk = __expf(-beta_sm * (d - dmin)) * inv_sw;
+                float fac = (dE_dd * wk) / fmaxf(d, 1e-6f);
+                gx += fac * dx; gy += fac * dy; gz += fac * dz;
+            }
+            atomicAdd(&s_grad_a[a_idx][0], gx);
+            atomicAdd(&s_grad_a[a_idx][1], gy);
+            atomicAdd(&s_grad_a[a_idx][2], gz);
+        }
+
+        // 4. Smooth PB steric-clash wall (parallel over (h, rec_atom))
+        if (clash_weight > 0.0f && n_rec > 0) {
+            for (int k = lane; k < n_rec; k += 32) {
+                float rx = __ldg(rec_xyz + 3*k + 0);
+                float ry = __ldg(rec_xyz + 3*k + 1);
+                float rz = __ldg(rec_xyz + 3*k + 2);
+                float rr = __ldg(rec_rad + k);
+                for (int h = 0; h < nh; ++h) {
+                    int a_idx = s_hidx[h];
+                    float dx = s_coords[a_idx][0] - rx;
+                    float dy = s_coords[a_idx][1] - ry;
+                    float dz = s_coords[a_idx][2] - rz;
+                    float r_allow = clash_ratio * (s_lrad[h] + rr);
+                    float d2 = dx*dx + dy*dy + dz*dz;
+                    if (d2 < r_allow * r_allow) {
+                        float d = sqrtf(d2 + 1e-12f);
+                        float ov = r_allow - d;
+                        my_clash += clash_weight * ov * ov;
+                        float fac = (-2.0f * clash_weight * ov) / fmaxf(d, 1e-6f);
+                        atomicAdd(&s_grad_a[a_idx][0], fac * dx);
+                        atomicAdd(&s_grad_a[a_idx][1], fac * dy);
+                        atomicAdd(&s_grad_a[a_idx][2], fac * dz);
+                    }
+                }
+            }
+        }
+        __syncwarp();
+
+        float tot_vina = warp_reduce_sum(my_vina);
+        float tot_gs = warp_reduce_sum(my_gs);
+        float tot_clash = warp_reduce_sum(my_clash);
+
+        // Thread 0: track monotone best, backprop atom forces -> Lie-algebra torsion gradient, Adam step!
+        if (lane == 0) {
+            float loss = tot_gs + lambda_vina * tot_vina + tot_clash;
+            if (step == 0) {
+                s_v_init = tot_vina;
+                s_best_loss = loss;
+                s_best_vina = tot_vina;
+                for (int i = 0; i < D; ++i) s_best_delta[i] = s_delta[i];
+            } else {
+                float vmax = fmaxf(s_v_init + 2.0f, 0.0f);
+                if (isfinite(loss) && loss < s_best_loss && tot_vina <= vmax) {
+                    s_best_loss = loss;
+                    s_best_vina = tot_vina;
+                    for (int i = 0; i < D; ++i) s_best_delta[i] = s_delta[i];
+                }
+            }
+
+            if (step < n_steps) {
+                float p_node[MAX_R][3], o_node[MAX_R][3];
+                for (int r = 0; r < nr; ++r) {
+                    float px=0,py=0,pz=0,ox=0,oy=0,oz=0;
+                    float rx0=s_r_orig[r][0], ry0=s_r_orig[r][1], rz0=s_r_orig[r][2];
+                    for (int a = s_abeg[r]; a < s_aend[r]; ++a) {
+                        float fx=s_grad_a[a][0], fy=s_grad_a[a][1], fz=s_grad_a[a][2];
+                        float dx=s_coords[a][0]-rx0, dy=s_coords[a][1]-ry0, dz=s_coords[a][2]-rz0;
+                        px+=fx; py+=fy; pz+=fz;
+                        ox+=dy*fz-dz*fy; oy+=dz*fx-dx*fz; oz+=dx*fy-dy*fx;
+                    }
+                    p_node[r][0]=px; p_node[r][1]=py; p_node[r][2]=pz;
+                    o_node[r][0]=ox; o_node[r][1]=oy; o_node[r][2]=oz;
+                }
+                for (int r = nr - 1; r >= 1; --r) {
+                    int par = s_parent[r];
+                    float ppx=p_node[r][0], ppy=p_node[r][1], ppz=p_node[r][2];
+                    p_node[par][0]+=ppx; p_node[par][1]+=ppy; p_node[par][2]+=ppz;
+                    float dx=s_r_orig[r][0]-s_r_orig[par][0], dy=s_r_orig[r][1]-s_r_orig[par][1], dz=s_r_orig[r][2]-s_r_orig[par][2];
+                    o_node[par][0]+=o_node[r][0]+(dy*ppz-dz*ppy);
+                    o_node[par][1]+=o_node[r][1]+(dz*ppx-dx*ppz);
+                    o_node[par][2]+=o_node[r][2]+(dx*ppy-dy*ppx);
+                }
+
+                float g_del[6 + MAX_T];
+                g_del[0] = p_node[0][0]; g_del[1] = p_node[0][1]; g_del[2] = p_node[0][2];
+
+                // Exact SO(3) left-Jacobian transpose: J_l(dr)^T * tau
+                float rx = s_delta[3], ry = s_delta[4], rz = s_delta[5];
+                float tx = o_node[0][0], ty = o_node[0][1], tz = o_node[0][2];
+                float th2 = rx*rx + ry*ry + rz*rz;
+                float c1, c2;
+                if (th2 < 1e-6f) {
+                    c1 = 0.5f - th2 / 24.0f;
+                    c2 = (1.0f / 6.0f) - th2 / 120.0f;
+                } else {
+                    float th = sqrtf(th2);
+                    float s_th, c_th; __sincosf(th, &s_th, &c_th);
+                    c1 = (1.0f - c_th) / th2;
+                    c2 = (th - s_th) / (th2 * th);
+                }
+                // t_cross_r = tau x dr; r_cross_tr = dr x (tau x dr)
+                float cx1 = ty*rz - tz*ry, cy1 = tz*rx - tx*rz, cz1 = tx*ry - ty*rx;
+                float cx2 = ry*cz1 - rz*cy1, cy2 = rz*cx1 - rx*cz1, cz2 = rx*cy1 - ry*cx1;
+                g_del[3] = tx + c1 * cx1 + c2 * cx2;
+                g_del[4] = ty + c1 * cy1 + c2 * cy2;
+                g_del[5] = tz + c1 * cz1 + c2 * cz2;
+
+                for (int r = 1; r < nr; ++r)
+                    g_del[6+r-1] = o_node[r][0]*s_r_axis[r][0] + o_node[r][1]*s_r_axis[r][1] + o_node[r][2]*s_r_axis[r][2];
+
+                // Gradient sanitize + norm clip to 10.0
+                float gn2 = 0.0f;
+                for (int i = 0; i < D; ++i) {
+                    if (!isfinite(g_del[i])) g_del[i] = 0.0f;
+                    gn2 += g_del[i] * g_del[i];
+                }
+                float scale = (gn2 > 100.0f) ? (10.0f * rsqrtf(gn2)) : 1.0f;
+
+                // Cosine-annealed Adam step
+                float cur_lr = lr_base * (0.1f + 0.45f * (1.0f + cosf(M_PI_F * (float)step / (float)max(n_steps, 1))));
+                beta1_pow *= 0.9f;
+                beta2_pow *= 0.999f;
+                float inv_bc1 = 1.0f / (1.0f - beta1_pow);
+                float inv_bc2 = 1.0f / (1.0f - beta2_pow);
+
+                for (int i = 0; i < D; ++i) {
+                    float gi = g_del[i] * scale;
+                    float mi = 0.9f * s_m[i] + 0.1f * gi;
+                    float vi = 0.999f * s_v[i] + 0.001f * gi * gi;
+                    s_m[i] = mi; s_v[i] = vi;
+                    float mh = mi * inv_bc1;
+                    float vh = vi * inv_bc2;
+                    float upd = s_delta[i] - cur_lr * mh / (sqrtf(vh) + 1e-8f);
+                    float lim = (i < 3) ? max_trans : ((i < 6) ? max_rot : max_tors);
+                    s_delta[i] = fminf(fmaxf(upd, -lim), lim);
+                }
+            }
+        }
+        __syncwarp();
+    }
+
+    // Reconstruct final best_delta -> out_confs & out_heavy_xyz & out_vina!
+    run_fk(s_best_delta);
+    float* h_dst = out_heavy_xyz + (size_t)p_idx * MAX_A * 3;
+    for (int h = lane; h < nh; h += 32) {
+        int a = s_hidx[h];
+        h_dst[3*h+0] = s_coords[a][0];
+        h_dst[3*h+1] = s_coords[a][1];
+        h_dst[3*h+2] = s_coords[a][2];
+    }
+    if (lane == 0) {
+        float* c_dst = out_confs + (size_t)p_idx * (7 + MAX_T);
+        c_dst[0] = s_t0[0] + s_best_delta[0];
+        c_dst[1] = s_t0[1] + s_best_delta[1];
+        c_dst[2] = s_t0[2] + s_best_delta[2];
+        float dq_r[4], q_fin[4];
+        rotvec_to_quat(s_best_delta[3], s_best_delta[4], s_best_delta[5], dq_r);
+        quat_mul(dq_r, s_q0, q_fin); quat_norm(q_fin);
+        c_dst[3]=q_fin[0]; c_dst[4]=q_fin[1]; c_dst[5]=q_fin[2]; c_dst[6]=q_fin[3];
+        for (int t = 0; t < nt; ++t) c_dst[7+t] = norm_angle(s_th0[t] + s_best_delta[6+t]);
+        out_vina[p_idx] = s_best_vina;
     }
 }
 
 extern "C" {
+
+__global__ void init_acc_queues_kernel(int* next_chain, int* best_ord, int n_ligands) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n_ligands) next_chain[i] = 0;
+    if (i < n_ligands * 9) best_ord[i] = float_to_ord(1e25f);
+}
 
 void launch_accurate_vina_mc(
     int bucket_id,
@@ -720,6 +1835,8 @@ void launch_accurate_vina_mc(
     int bfgs_explore_steps, int bfgs_polish_steps, int ls_trials,
     float v_grid_exp, float polish_raw_margin,
     int mutate_mode, float temp_init, float temp_final,
+    int pol_start, int fast_exp, float mid_frac1, float prune_margin1, float mid_frac2, float prune_margin2,
+    int* g_lig_next_chain, int* g_lig_best_ord,
     int force_bpl, unsigned long long base_seed,
     float box_cx, float box_cy, float box_cz, float box_sx, float box_sy, float box_sz,
     float* out_energies, float* out_confs
@@ -728,16 +1845,62 @@ void launch_accurate_vina_mc(
         init_x, init_y, init_z,
         1.0f/spacing, 1.0f/spacing, 1.0f/spacing, spacing, spacing, spacing,
         (float)(ni-1), (float)(nj-1), (float)(nk-1), slope};
-    int max_b = max(1, chains_per_lig / 64);
+    int n_init = n_ligands * 9;
+    init_acc_queues_kernel<<<(n_init + 255) / 256, 256>>>(g_lig_next_chain, g_lig_best_ord, n_ligands);
+
+    if (n_ligands < 8 && force_bpl >= 0) {
+        int dev = 0, max_smem = 49152, sm_cnt = 108;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+        cudaDeviceGetAttribute(&sm_cnt, cudaDevAttrMultiProcessorCount, dev);
+        #define LAUNCH_WARP(MA, MT, MR, MP, SEST) do { \
+            size_t ws_sz = sizeof(WarpMCState<MA, MT, MR>); \
+            int nw = ((size_t)(SEST) + 4 * ws_sz <= (size_t)max_smem) ? 4 : 2; \
+            size_t dyn_bytes = (size_t)nw * ws_sz; \
+            if ((size_t)(SEST) + dyn_bytes > 48000) { \
+                cudaFuncSetAttribute( \
+                    accurate_vina_mc_warp_kernel<MA, MT, MR, MP, 8>, \
+                    cudaFuncAttributeMaxDynamicSharedMemorySize, \
+                    (int)dyn_bytes); \
+            } \
+            int max_b = max(1, (chains_per_lig + nw - 1) / nw); \
+            int mult = (bucket_id == 2) ? 2 : 4; \
+            int default_b = max(4, (mult * sm_cnt + n_ligands - 1) / n_ligands); \
+            int want_b = (force_bpl > 0) ? force_bpl : default_b; \
+            int blocks_per_lig = min(want_b, max_b); \
+            dim3 grid(n_ligands, blocks_per_lig); \
+            accurate_vina_mc_warp_kernel<MA, MT, MR, MP, 8><<<grid, nw * 32, dyn_bytes>>>( \
+                gd, lig_descs, all_local_xyz, all_xs, all_rigid_parent, all_atom_begin, all_atom_end, \
+                all_rel_origin, all_rel_axis, all_pairs, n_ligands, chains_per_lig, base_search_depth, depth_per_rot, \
+                bfgs_explore_steps, bfgs_polish_steps, ls_trials, v_grid_exp, polish_raw_margin, \
+                mutate_mode, temp_init, temp_final, pol_start, fast_exp, mid_frac1, prune_margin1, mid_frac2, prune_margin2, \
+                g_lig_next_chain, g_lig_best_ord, base_seed, \
+                box_cx, box_cy, box_cz, box_sx, box_sy, box_sz, out_energies, out_confs); \
+        } while (0)
+        if (bucket_id == 0) {
+            LAUNCH_WARP(40, 8, 9, 400, 8600);
+        } else if (bucket_id == 1) {
+            LAUNCH_WARP(72, 18, 19, 1600, 19000);
+        } else {
+            LAUNCH_WARP(128, 32, 33, 4096, 40500);
+        }
+        #undef LAUNCH_WARP
+        return;
+    }
+
+    // Batch-throughput path (n_ligands >= 8): 1 thread/chain saturates all SMs across the batch!
+    int blk_sz = 64;
+    int max_b = max(1, chains_per_lig / blk_sz);
     int default_b = max(4, (648 + n_ligands - 1) / n_ligands);
     int want_b = (force_bpl > 0) ? force_bpl : default_b;
     int blocks_per_lig = min(want_b, max_b);
     dim3 grid(n_ligands, blocks_per_lig);
-    #define LAUNCH_ACC(MA, MT, MR, MP) accurate_vina_mc_kernel<MA, MT, MR, MP, 8><<<grid, 64>>>( \
+    #define LAUNCH_ACC(MA, MT, MR, MP) accurate_vina_mc_kernel<MA, MT, MR, MP, 8><<<grid, blk_sz>>>( \
         gd, lig_descs, all_local_xyz, all_xs, all_rigid_parent, all_atom_begin, all_atom_end, \
         all_rel_origin, all_rel_axis, all_pairs, n_ligands, chains_per_lig, base_search_depth, depth_per_rot, \
         bfgs_explore_steps, bfgs_polish_steps, ls_trials, v_grid_exp, polish_raw_margin, \
-        mutate_mode, temp_init, temp_final, base_seed, \
+        mutate_mode, temp_init, temp_final, pol_start, fast_exp, mid_frac1, prune_margin1, mid_frac2, prune_margin2, \
+        g_lig_next_chain, g_lig_best_ord, base_seed, \
         box_cx, box_cy, box_cz, box_sx, box_sy, box_sz, out_energies, out_confs)
     if (bucket_id == 0) {
         LAUNCH_ACC(40, 8, 9, 400);
@@ -756,15 +1919,16 @@ void launch_cluster_and_expand_accurate(
     const float* all_rel_origin, const float* all_rel_axis, const int* all_heavy_idx,
     const float* cand_energies, const float* cand_confs,
     int n_ligands, int n_seed_groups, int cands_per_group, int max_modes, float min_rmsd, float energy_range,
+    int no_clash,
     int* out_group_counts, float* out_vina, float* out_centers, float* out_heavy_xyz,
     int* out_cand_idx, int* out_cluster_sizes
 ) {
     int n_blks = n_ligands * n_seed_groups;
     float r2 = min_rmsd * min_rmsd;
-    #define LAUNCH_CLA(MA, MT, MR) cluster_and_expand_accurate_kernel<MA, MT, MR, 2048><<<n_blks, 64>>>( \
+    #define LAUNCH_CLA(MA, MT, MR) cluster_and_expand_accurate_kernel<MA, MT, MR, 3072><<<n_blks, 64>>>( \
         lig_descs, all_local_xyz, all_rigid_parent, all_atom_begin, all_atom_end, \
         all_rel_origin, all_rel_axis, all_heavy_idx, cand_energies, cand_confs, \
-        n_ligands, n_seed_groups, cands_per_group, max_modes, r2, energy_range, \
+        n_ligands, n_seed_groups, cands_per_group, max_modes, r2, energy_range, no_clash, \
         out_group_counts, out_vina, out_centers, out_heavy_xyz, out_cand_idx, out_cluster_sizes)
     if (bucket_id == 0) {
         LAUNCH_CLA(40, 8, 9);
@@ -774,6 +1938,49 @@ void launch_cluster_and_expand_accurate(
         LAUNCH_CLA(128, 32, 33);
     }
     #undef LAUNCH_CLA
+}
+
+void launch_refine_genscore_vina_cuda(
+    int bucket_id,
+    const float* grid_fp32, int ni, int nj, int nk,
+    float init_x, float init_y, float init_z, float spacing, float slope,
+    const LigandDesc* lig_descs, const float* all_local_xyz, const uint8_t* all_xs,
+    const int* all_rigid_parent, const int* all_atom_begin, const int* all_atom_end,
+    const float* all_rel_origin, const float* all_rel_axis,
+    const int* all_heavy_idx, const IntraPair* all_pairs,
+    const float* lig_hrad,
+    const float* rec_xyz, const float* rec_rad, int n_rec,
+    const float* pocket_pos, int n_res, int max_res_atoms,
+    const float* all_pi, const float* all_sigma, const float* all_mu,
+    const int* pose_mdn_off, int n_gauss,
+    const int* pose_lig_idx,
+    const float* init_confs,
+    int n_poses,
+    float lambda_vina, int n_steps, float lr_base,
+    float max_trans, float max_rot, float max_tors,
+    float clash_ratio, float clash_weight,
+    float* out_confs, float* out_heavy_xyz, float* out_vina
+) {
+    if (n_poses <= 0) return;
+    VinaGridDesc gd{grid_fp32, ni, nj, nk, nj * nk, (size_t)ni * (size_t)nj * (size_t)nk,
+        init_x, init_y, init_z,
+        1.0f/spacing, 1.0f/spacing, 1.0f/spacing, spacing, spacing, spacing,
+        (float)(ni-1), (float)(nj-1), (float)(nk-1), slope};
+    #define LAUNCH_REF(MA, MT, MR, MP) refine_genscore_vina_cuda_kernel<MA, MT, MR, MP><<<n_poses, 32>>>( \
+        gd, lig_descs, all_local_xyz, all_xs, all_rigid_parent, all_atom_begin, all_atom_end, \
+        all_rel_origin, all_rel_axis, all_heavy_idx, all_pairs, lig_hrad, \
+        rec_xyz, rec_rad, n_rec, pocket_pos, n_res, max_res_atoms, \
+        all_pi, all_sigma, all_mu, pose_mdn_off, n_gauss, pose_lig_idx, init_confs, n_poses, \
+        lambda_vina, n_steps, lr_base, max_trans, max_rot, max_tors, clash_ratio, clash_weight, \
+        out_confs, out_heavy_xyz, out_vina)
+    if (bucket_id == 0) {
+        LAUNCH_REF(40, 8, 9, 400);
+    } else if (bucket_id == 1) {
+        LAUNCH_REF(72, 18, 19, 1600);
+    } else {
+        LAUNCH_REF(128, 32, 33, 4096);
+    }
+    #undef LAUNCH_REF
 }
 
 }

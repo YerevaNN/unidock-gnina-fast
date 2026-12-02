@@ -36,8 +36,7 @@ MODE_PRESETS: dict[str, dict] = {
         "backend": "accurate_cuda",
         "n_seeds": 2,
         "chains_by_bucket": (512, 768, 1024),
-        "base_search_depth": 48,
-        "depth_per_rot": 4,
+        "depth_by_bucket": ((48, 4), (48, 4), (48, 4)),
         "num_modes": 80,
         "min_rmsd_by_bucket": (1.25, 1.50, 1.75),
         "energy_range": 6.0,
@@ -305,8 +304,7 @@ def dock_and_score(
             parse_threads=parse_threads,
             n_seeds=n_seeds if n_seeds is not None else cfg["n_seeds"],
             chains_by_bucket=cfg["chains_by_bucket"],
-            base_search_depth=cfg["base_search_depth"],
-            depth_per_rot=cfg["depth_per_rot"],
+            depth_by_bucket=cfg["depth_by_bucket"],
             num_modes=num_modes if num_modes is not None else cfg["num_modes"],
             min_rmsd_by_bucket=(
                 (min_rmsd, min_rmsd, min_rmsd) if min_rmsd is not None else cfg["min_rmsd_by_bucket"]

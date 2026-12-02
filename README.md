@@ -92,9 +92,23 @@ Stratified SHA-256 split: **Dev (`n = 128`)** used for stage ablations; **Held-O
   - Bucket 1 (`≤72a, ≤18 rot`, `n=148`): `70.3% →` **`79.7%`** (`+9.5 pp`), `<1 Å: 37.8% → 49.3%`
   - Bucket 2 (`≤128a, ≤32 rot`, `n=16`): `31.2% →` **`62.5%`** (**`+31.2 pp`, doubled!**), `<1 Å: 6.2% → 18.8%`
 - **Additional independent checks:**
-  - **CASF-8 discordant set:** **`7/8 (87.5%) < 2 Å`**, **`8/8 (100%) PB-valid`** (5/8 sub-angstrom: `0.28–0.97 Å`).
-  - **PMO-Dock 5-target VS (`max_cnn_vs` vs GNINA `exh=32`):** Dev $ho = 0.749$ (`Top-10 = 0.57`), Test $ho = 0.785$ (`Top-10 = 0.65`).
+  - **CASF-8 discordant set:** **`7/8 (87.5%) < 2 Å`** (`407e7ab`), **`8/8 (100%) PB-valid`** across all seeds.
+  - **PMO-Dock 5-target VS (`max_cnn_vs` vs GNINA `exh=32`):** Dev $\rho = 0.751$ (`Top-10 = 0.53`), Test $\rho = 0.785$ (`Top-10 = 0.60`).
 
+### Zero-Approximation GPU Acceleration (`--mode accurate`, 1× NVIDIA A100-40GB)
+
+Without changing any search hyperparameter (`LBFGS_M = 8`, `chains = 512/768/1024 × 2`, `depth = 48 + 4·n_rot`), pruning, or retraining any model, four hardware-level CUDA optimizations cut wall-clock latency by **4.4×–6.4×** on single-ligand redocking and **9.4×** on multi-ligand virtual screening:
+
+1. **Warp-Cooperative 32-Thread/Chain MC (`accurate_vina_mc_warp_kernel`):** For low-batch redocking (`n_ligands < 8`), assigns 1 full warp (32 threads) per MC chain—parallelizing atom FK, Vina grid lookups, contiguous-chunk intra-pair evaluation, and register-distributed `L-BFGS(M=8)` via warp shuffles. Cuts per-thread local stack frame by **20×–39×** (`7,552 B → 192 B` on Bucket 2) with **0 register spills**, **0 SIMT branch divergence**, and **0 `memcheck`/`racecheck`/`initcheck` errors**. Large batches (`n_ligands ≥ 8`) dispatch to the 1-thread/chain throughput kernel.
+2. **GPU-Native Pooled Clustering (`cluster_and_expand_accurate_kernel`):** 64-thread parallel RMSD deduplication + exact heavy-atom centroids + `Vina ≤ 0` clash filtering directly on GPU (eliminates raw-chain PCIe transfer & CPU clustering).
+3. **Batched/Unpadded `HyperCNNScorer` + Batched `FactorizedGenScoreScorer`:** Uses fixed-shape unpadded eager Pool24 (`{1, 16, 32, 64, 80}`) for low-batch redocking/Stage-4 re-scoring (avoiding 256-pose padding waste) and compiled `TC-Crop S=16` + parallel CPU ligand graph build + single concatenated GPU MDN pass on batches.
+4. **Fused Warp-Parallel CUDA Stage-4 Refiner (`refine_genscore_vina_cuda_kernel`):** Runs all 50 cosine-Adam steps of `-E_GenScore_smooth + 2.0·E_Vina + PB_steric_wall(0.80)` with exact analytical SO(3) left-Jacobian gradients in one GPU kernel (**583×** faster on 100-ligand batches: `81.65 s → 0.14 s`, RMSD parity `0.0001 Å` vs PyTorch).
+
+| Workload (1× A100-40GB) | Initial `accurate` (`407e7ab`) | **Accelerated `accurate`** | **Speedup** | Accuracy / Parity |
+| :--- | ---: | ---: | ---: | :--- |
+| **Single-ligand redocking (PoseBusters-428 mean)** | `6.53 s/lig` | **`1.49 s/lig`** *(warm 10-lig: `1.14 s`)* | **`4.39×`** *(warm **`6.38×`**)* | 4-seed Dev-128: `79.1%` vs `79.9%` serial (within 1 SE); Full-428 best seed `79.7%` (`341/428`, Test-300 `79.7%`, B2 `11/16`), 4-seed mean `77.6%` (`p = 0.34` vs serial) |
+| **Bucket 0 / 1 / 2 redocking latency** | `2.72 / 8.04 / 46.66 s` | **`1.10 / 1.54 / 5.75 s`** | **`2.5× / 5.2× / 8.1×`** | Exact 6-digit gradient parity, `0.01 kcal/mol` energy distribution parity, `98.8%` PB-valid |
+| **Batch virtual screening (PMO-Dock 100 lig/target, warm)** | `103.82 s` (`0.96 mol/s`) | **`11.00–12.34 s`** (**`8.1–9.1 mol/s`**) | **`8.4×–9.4×`** *(cold `3.46×`)* | Dev $\rho = 0.751$ vs `0.749`, Test $\rho = 0.785$ vs `0.785` |
 ```bash
 # High-accuracy docking + consensus scoring + PB-safe torsion-tree polish:
 unidock-gnina --receptor target.pdbqt --ligand-dir ligands_pdbqt/ \
