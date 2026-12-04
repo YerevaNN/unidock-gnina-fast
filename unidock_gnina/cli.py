@@ -56,6 +56,10 @@ Examples:
     ap.add_argument("--ligand-dir", help="Directory containing input ligand *.pdbqt files.")
     ap.add_argument("--ligand-index", help="Text file with one ligand PDBQT path per line.")
     ap.add_argument("--ligands", nargs="+", help="One or more ligand PDBQT file paths.")
+    ap.add_argument("--smiles-file", help="SMILES file (.smi/.txt/.tsv/.csv) to auto-prepare into 3D PDBQT (with pH 7.4 protonation in --mode accurate).")
+    ap.add_argument("--smiles", nargs="+", help="One or more inline SMILES strings to auto-prepare and dock.")
+    ap.add_argument("--protonate-ph74", action="store_true", help="Force physiological pH 7.4 protonation for SMILES inputs (default ON in --mode accurate).")
+    ap.add_argument("--no-protonate", action="store_true", help="Disable pH 7.4 protonation for SMILES inputs.")
 
     box = ap.add_argument_group("Binding pocket box (specify --center + --size OR --autobox-ligand)")
     box.add_argument("--center", nargs=3, type=float, metavar=("X", "Y", "Z"))
@@ -115,10 +119,21 @@ Examples:
     else:
         ap.error("Specify either --center X Y Z --size SX SY SZ or --autobox-ligand FILE.")
 
-    ligands = _collect_ligands(args)
+    smiles_list, smi_ids = None, None
+    if args.smiles_file:
+        from .ligand_prep import load_smiles_file
+        smiles_list, smi_ids = load_smiles_file(args.smiles_file)
+    elif args.smiles:
+        smiles_list = list(args.smiles)
+        smi_ids = [f"lig_{i:06d}" for i in range(len(smiles_list))]
+    ligands = None if smiles_list is not None else _collect_ligands(args)
+    ph74_opt = False if args.no_protonate else (True if args.protonate_ph74 else None)
     dock_and_score(
         receptor_path=args.receptor,
         ligand_paths=ligands,
+        smiles=smiles_list,
+        ligand_ids=smi_ids,
+        protonate_ph74=ph74_opt,
         center=center,
         size=size,
         mode=args.mode,

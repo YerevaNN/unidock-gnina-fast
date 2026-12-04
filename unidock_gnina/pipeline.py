@@ -241,9 +241,9 @@ def ensure_unidock_maps(
 
 def dock_and_score(
     receptor_path: str,
-    ligand_paths: Sequence[str],
-    center: Sequence[float],
-    size: Sequence[float],
+    ligand_paths: Sequence[str] | None = None,
+    center: Sequence[float] = (0.0, 0.0, 0.0),
+    size: Sequence[float] = (20.0, 20.0, 20.0),
     mode: str = "hyper",
     out_path: str | None = None,
     save_poses_dir: str | None = None,
@@ -270,6 +270,9 @@ def dock_and_score(
     batch_size: int | None = None,
     scoring: str = "vina",
     spacing: float = 0.375,
+    smiles: Sequence[str] | None = None,
+    ligand_ids: Sequence[str] | None = None,
+    protonate_ph74: bool | None = None,
     quiet: bool = False,
 ) -> dict:
     """Run GPU molecular docking + exact batched GNINA v1.3.3 3D-CNN rescoring.
@@ -280,10 +283,36 @@ def dock_and_score(
     """
     if mode not in MODE_PRESETS:
         raise ValueError(f"Unknown mode '{mode}'. Choose from {list(MODE_PRESETS.keys())}.")
-    if not ligand_paths:
-        raise ValueError("No ligand PDBQT files provided.")
-
     cfg = dict(MODE_PRESETS[mode])
+    if smiles is not None:
+        import shutil, tempfile
+        from .ligand_prep import prepare_smiles_batch
+        use_ph74 = (mode == "accurate") if protonate_ph74 is None else bool(protonate_ph74)
+        tmp_prep = tempfile.mkdtemp(prefix="udg_smiles_prep_")
+        try:
+            prep_paths, _ = prepare_smiles_batch(
+                smiles, tmp_prep, ligand_ids=ligand_ids,
+                protonate_ph74=use_ph74, n_threads=parse_threads, seed=seed,
+            )
+            if not prep_paths:
+                raise ValueError("Failed to prepare any valid 3D ligand PDBQT from provided SMILES.")
+            return dock_and_score(
+                receptor_path=receptor_path, ligand_paths=prep_paths,
+                center=center, size=size, mode=mode, out_path=out_path,
+                save_poses_dir=save_poses_dir, unidock_bin=unidock_bin,
+                models_dir=models_dir, genscore_models_dir=genscore_models_dir,
+                refine_top1=refine_top1, use_maps=use_maps, maps_cache_dir=maps_cache_dir,
+                chunk_size=chunk_size, seed=seed, unidock_cpu=unidock_cpu,
+                parse_threads=parse_threads, device=device, n_seeds=n_seeds,
+                seed_agg=seed_agg, search_mode=search_mode, num_modes=num_modes,
+                min_rmsd=min_rmsd, energy_range=energy_range, cascade_topk=cascade_topk,
+                precision=precision, batch_size=batch_size, scoring=scoring,
+                spacing=spacing, smiles=None, ligand_ids=None, protonate_ph74=None, quiet=quiet,
+            )
+        finally:
+            shutil.rmtree(tmp_prep, ignore_errors=True)
+    if not ligand_paths:
+        raise ValueError("No ligand PDBQT files or SMILES provided.")
     if cfg.get("backend") == "accurate_cuda":
         if scoring != "vina":
             raise ValueError(
@@ -299,7 +328,7 @@ def dock_and_score(
             save_poses_dir=save_poses_dir,
             models_dir=models_dir,
             genscore_models_dir=genscore_models_dir,
-            chunk_size=min(chunk_size, 256),
+            chunk_size=min(chunk_size, 1024),
             seed=seed,
             parse_threads=parse_threads,
             n_seeds=n_seeds if n_seeds is not None else cfg["n_seeds"],

@@ -231,7 +231,7 @@ def dock_and_score_accurate(
     save_poses_dir: str | None = None,
     models_dir: str | None = None,
     genscore_models_dir: str | None = None,
-    chunk_size: int = 256,
+    chunk_size: int = 1024,
     seed: int = 42,
     parse_threads: int = 0,
     n_seeds: int = 2,
@@ -245,12 +245,13 @@ def dock_and_score_accurate(
     refine_top1: bool = True,
     refine_lambda_vina: float = 2.0,
     refine_steps: int = 50,
-    pol_start: int = 0,
+    pol_start: int = 6,
     fast_exp: int = 0,
-    mid_frac1: float = 0.0,
-    prune_margin1: float = 0.0,
+    mid_frac1: float = 0.50,
+    prune_margin1: float = 5.5,
     mid_frac2: float = 0.0,
     prune_margin2: float = 0.0,
+    cnn_cascade_topk: int = 24,
     genscore_n_models: int = 3,
     use_compile: bool = True,
     quiet: bool = False,
@@ -386,8 +387,6 @@ def dock_and_score_accurate(
                     use_fast_split = (
                         bid == 0
                         and n_lig >= 16
-                        and mid_frac1 <= 0.0
-                        and mid_frac2 <= 0.0
                         and fast_exp == 0
                     )
                     if use_fast_split:
@@ -562,17 +561,9 @@ def dock_and_score_accurate(
                     slots_g = torch.from_numpy(np.concatenate(slots_list)).cuda()
                     ligs_g = torch.from_numpy(np.concatenate(ligs_list)).cuda()
 
-                    # Batched exact 3-model GNINA CNN scoring (TritonDualDense13 for s2a+s2b!)
-                    gn_s_t, gn_a_t = _score_gnina_3models(
-                        cnn, bid, cells, packed, out_h, out_ctr, slots_g, ligs_g,
-                        triton_dual_dense=triton_dual_dense,
-                    )
-                    gn_s_all = gn_s_t.cpu().numpy()
-                    gn_a_all = gn_a_t.cpu().numpy()
+                    # Collect overlapped CPU ligand graphs -> single Triton MDN head + single Triton AABB pose score!
                     v_all_np = out_v[slots_g.long()].cpu().numpy()
                     cidx_all_np = out_cidx[slots_g.long()].cpu().numpy()
-
-                    # Collect overlapped CPU ligand graphs -> single Triton MDN head + single Triton AABB pose score!
                     gs_graphs = pre_graphs if pre_graphs is not None else fut_gs_graphs.result()
                     all_pi, all_sig, all_mu, nl_counts = gs.compute_mdn_from_graphs(gs_graphs)
                     n_gauss = int(all_pi.shape[-1])
@@ -594,33 +585,85 @@ def dock_and_score_accurate(
                         all_pi, all_sig, all_mu, dist_thresh=5.0,
                     ).cpu().numpy()
 
+                    # Two-tier exact GNINA 3-CNN cascade:
+                    # Tier 1: s1 (crossdock_default2018_KD_4) on all modes (~1/3 CNN cost)
+                    # Tier 2: TritonDualDense13 (s2a+s2b) on Top-K preliminary consensus modes per ligand!
+                    use_cascade = (cnn_cascade_topk > 0) and (total_modes > n_lig * cnn_cascade_topk)
+                    if use_cascade:
+                        s1_t, a1_t = cnn.score_model(bid, cells, packed, out_h, out_ctr, slots_g, ligs_g, "s1")
+                        s1_all = s1_t.cpu().numpy()
+                        a1_all = a1_t.cpu().numpy()
+                        keep_global_idxs = []
+                        keep_offs = [0]
+                        for p_i in range(n_lig):
+                            p0, p1 = pose_offs[p_i], pose_offs[p_i + 1]
+                            nm = p1 - p0
+                            if nm == 0:
+                                keep_offs.append(keep_offs[-1])
+                                continue
+                            if nm <= cnn_cascade_topk:
+                                loc = np.arange(nm, dtype=np.int32)
+                            else:
+                                prelim = _zscore_np(s1_all[p0:p1]) + _zscore_np(gs_s_all[p0:p1]) + 0.5 * _zscore_np(-v_all_np[p0:p1])
+                                loc = np.argpartition(prelim, -cnn_cascade_topk)[-cnn_cascade_topk:]
+                            keep_global_idxs.append(p0 + loc)
+                            keep_offs.append(keep_offs[-1] + len(loc))
+                        k_idx_np = np.concatenate(keep_global_idxs).astype(np.int64)
+                        k_idx_g = torch.from_numpy(k_idx_np).cuda()
+                        k_slots_g = slots_g[k_idx_g]
+                        k_ligs_g = ligs_g[k_idx_g]
+                        if triton_dual_dense is not None:
+                            s2a_t, a2a_t, s2b_t, a2b_t = triton_dual_dense.score_both(
+                                bid, cells, packed, out_h, out_ctr, k_slots_g, k_ligs_g
+                            )
+                        else:
+                            s2a_t, a2a_t = cnn.score_model(bid, cells, packed, out_h, out_ctr, k_slots_g, k_ligs_g, "s2a")
+                            s2b_t, a2b_t = cnn.score_model(bid, cells, packed, out_h, out_ctr, k_slots_g, k_ligs_g, "s2b")
+                        gn_s_sub = ((s1_t[k_idx_g] + s2a_t + s2b_t) / 3.0).cpu().numpy()
+                        gn_a_sub = ((a1_t[k_idx_g] + a2a_t + a2b_t) / 3.0).cpu().numpy()
+                        gs_s_sub = gs_s_all[k_idx_np]
+                        v_sub = v_all_np[k_idx_np]
+                        cidx_sub = cidx_all_np[k_idx_np]
+                    else:
+                        gn_s_t, gn_a_t = _score_gnina_3models(
+                            cnn, bid, cells, packed, out_h, out_ctr, slots_g, ligs_g,
+                            triton_dual_dense=triton_dual_dense,
+                        )
+                        gn_s_sub = gn_s_t.cpu().numpy()
+                        gn_a_sub = gn_a_t.cpu().numpy()
+                        gs_s_sub = gs_s_all
+                        v_sub = v_all_np
+                        cidx_sub = cidx_all_np
+                        keep_offs = pose_offs
+
                     # Select winning Top-1 pose per ligand via parameter-free consensus
                     win_p_idxs = []
                     win_cidxs = []
                     win_mdn_offs = []
                     win_meta = {}
                     for p_i, orig_i in enumerate(packed["orig_idx"]):
-                        p0, p1 = pose_offs[p_i], pose_offs[p_i + 1]
-                        if p1 == p0:
+                        k0, k1 = keep_offs[p_i], keep_offs[p_i + 1]
+                        n_orig_m = pose_offs[p_i + 1] - pose_offs[p_i]
+                        if k1 == k0:
                             chunk_rows[orig_i] = {
                                 "cnn_vs": None, "cnn_score": None, "cnn_affinity": None,
                                 "genscore": None, "vina_affinity": None, "max_cnn_vs": None, "n_modes": 0,
                             }
                             continue
-                        gn_s = gn_s_all[p0:p1]
-                        gn_a = gn_a_all[p0:p1]
-                        gs_s = gs_s_all[p0:p1]
-                        v_cl = v_all_np[p0:p1]
+                        gn_s = gn_s_sub[k0:k1]
+                        gn_a = gn_a_sub[k0:k1]
+                        gs_s = gs_s_sub[k0:k1]
+                        v_cl = v_sub[k0:k1]
                         ens = _zscore_np(gn_s) + _zscore_np(gs_s) + 0.5 * _zscore_np(-v_cl)
                         best_k = int(np.argmax(ens))
                         win_p_idxs.append(p_i)
-                        win_cidxs.append(int(cidx_all_np[p0 + best_k]))
+                        win_cidxs.append(int(cidx_sub[k0 + best_k]))
                         win_mdn_offs.append(mdn_atom_offs[p_i] * n_res_p * n_gauss)
                         win_meta[p_i] = (
                             orig_i,
                             float(gn_s[best_k]), float(gn_a[best_k]),
                             float(gs_s[best_k]), float(v_cl[best_k]),
-                            float(np.max(gn_s * gn_a)), int(p1 - p0),
+                            float(np.max(gn_s * gn_a)), int(n_orig_m),
                         )
                     torch.cuda.synchronize()
                     tot_score_s += time.perf_counter() - t_sc0
@@ -662,10 +705,10 @@ def dock_and_score_accurate(
                         )
 
                         # Re-score all refined Top-1 poses in ONE batched CNN call!
-                        ref_ctrs_g = torch.empty((n_win, 3), dtype=torch.float32, device="cuda")
-                        for wi, p_i in enumerate(win_p_idxs):
-                            nh = int(lig_nh_np[p_i])
-                            ref_ctrs_g[wi] = ref_h_g[wi, :nh, :].mean(dim=0)
+                        win_nh_g = packed["lig_nh_g"][plig_g.long()].clamp(min=1)
+                        atom_ar = torch.arange(max_a, device="cuda").unsqueeze(0)
+                        h_mask = (atom_ar < win_nh_g.unsqueeze(1)).unsqueeze(-1).to(ref_h_g.dtype)
+                        ref_ctrs_g = (ref_h_g * h_mask).sum(dim=1) / win_nh_g.unsqueeze(-1).to(ref_h_g.dtype)
                         r_slots_g = torch.arange(n_win, dtype=torch.int32, device="cuda")
                         r_gn_s_t, r_gn_a_t = _score_gnina_3models(cnn, bid, cells, packed, ref_h_g, ref_ctrs_g, r_slots_g, plig_g, triton_dual_dense=triton_dual_dense)
                         r_gn_s_np = r_gn_s_t.cpu().numpy()

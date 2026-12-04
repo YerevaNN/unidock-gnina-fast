@@ -1251,7 +1251,8 @@ __global__ void __launch_bounds__(BLK_SZ, MIN_BLKS) accurate_vina_mc_fastbatch_k
     int bfgs_explore_steps, int bfgs_polish_steps, int ls_trials,
     float v_grid_exp, float polish_raw_margin,
     int mutate_mode, float temp_init, float temp_final, int pol_start,
-    int* __restrict__ g_lig_next_chain, unsigned long long base_seed,
+    float mid_frac1, float prune_margin1, float mid_frac2, float prune_margin2,
+    int* __restrict__ g_lig_next_chain, int* __restrict__ g_lig_best_ord, unsigned long long base_seed,
     float box_cx, float box_cy, float box_cz, float box_sx, float box_sy, float box_sz,
     float* __restrict__ out_energies, float* __restrict__ out_confs, int out_conf_stride
 ) {
@@ -1291,6 +1292,9 @@ __global__ void __launch_bounds__(BLK_SZ, MIN_BLKS) accurate_vina_mc_fastbatch_k
     const int D = 6 + nt;
     const int eff_depth = base_search_depth + depth_per_rot * nt;
     const int anneal_steps = max(1, (eff_depth * 35) / 100);
+    const int mid_step1 = (mid_frac1 > 0.0f) ? max(pol_start + 2, (int)((float)eff_depth * mid_frac1)) : 0;
+    const int mid_step2 = (mid_frac2 > 0.0f) ? max(mid_step1 + 4, (int)((float)eff_depth * mid_frac2)) : 0;
+    int* lig_best_arr = g_lig_best_ord ? (g_lig_best_ord + lig_idx * 9) : nullptr;
     const int auto_exp = min(64, max(24, (30 + na + 2 * nt) / 2));
     const int auto_pol = min(80, max(32, (40 + na + 2 * nt) / 2));
     const int n_exp = (bfgs_explore_steps > 0) ? bfgs_explore_steps : auto_exp;
@@ -1570,7 +1574,23 @@ __global__ void __launch_bounds__(BLK_SZ, MIN_BLKS) accurate_vina_mc_fastbatch_k
                         state=0;
                     } else {
                         mc_step++;
-                        if (mc_step < eff_depth) {
+                        bool pruned = false;
+                        if (lig_best_arr && best_e < 1e19f) {
+                            if (mid_step1 > 0 && mc_step == mid_step1 && prune_margin1 > 0.0f) {
+                                int oct = ((best_dst[0] >= box_cx) ? 1 : 0) | ((best_dst[1] >= box_cy) ? 2 : 0) | ((best_dst[2] >= box_cz) ? 4 : 0);
+                                float g_best = ord_to_float(__ldcg(&lig_best_arr[0]));
+                                float o_best = ord_to_float(__ldcg(&lig_best_arr[1 + oct]));
+                                if ((o_best < 1e19f && best_e > o_best + prune_margin1) || (g_best < 1e19f && best_e > g_best + 2.0f * prune_margin1))
+                                    pruned = true;
+                            } else if (mid_step2 > 0 && mc_step == mid_step2 && prune_margin2 > 0.0f) {
+                                int oct = ((best_dst[0] >= box_cx) ? 1 : 0) | ((best_dst[1] >= box_cy) ? 2 : 0) | ((best_dst[2] >= box_cz) ? 4 : 0);
+                                float g_best = ord_to_float(__ldcg(&lig_best_arr[0]));
+                                float o_best = ord_to_float(__ldcg(&lig_best_arr[1 + oct]));
+                                if ((o_best < 1e19f && best_e > o_best + prune_margin2) || (g_best < 1e19f && best_e > g_best + 2.0f * prune_margin2))
+                                    pruned = true;
+                            }
+                        }
+                        if (!pruned && mc_step < eff_depth) {
                             v_intra=10.0f; v_grid=v_grid_exp; bfgs_max_it=n_exp;
                             mutate_into_x(mc_step);
                             for (int i=0;i<7+nt;++i) x_eval[i]=x[i];
@@ -1580,9 +1600,34 @@ __global__ void __launch_bounds__(BLK_SZ, MIN_BLKS) accurate_vina_mc_fastbatch_k
                 } else {
                     cur_e = f0;
                     for (int i=0;i<7+nt;++i) cur_conf[i]=x[i];
-                    if (f0 < best_e) { best_e = f0; for (int i=0;i<7+nt;++i) best_dst[i] = x[i]; }
+                    if (f0 < best_e) {
+                        best_e = f0;
+                        for (int i=0;i<7+nt;++i) best_dst[i] = x[i];
+                        if (lig_best_arr) {
+                            int eo = float_to_ord(best_e);
+                            atomicMin(&lig_best_arr[0], eo);
+                            int oct = ((x[0] >= box_cx) ? 1 : 0) | ((x[1] >= box_cy) ? 2 : 0) | ((x[2] >= box_cz) ? 4 : 0);
+                            atomicMin(&lig_best_arr[1 + oct], eo);
+                        }
+                    }
                     phase=0; mc_step++;
-                    if (mc_step < eff_depth) {
+                    bool pruned = false;
+                    if (lig_best_arr && best_e < 1e19f) {
+                        if (mid_step1 > 0 && mc_step == mid_step1 && prune_margin1 > 0.0f) {
+                            int oct = ((best_dst[0] >= box_cx) ? 1 : 0) | ((best_dst[1] >= box_cy) ? 2 : 0) | ((best_dst[2] >= box_cz) ? 4 : 0);
+                            float g_best = ord_to_float(__ldcg(&lig_best_arr[0]));
+                            float o_best = ord_to_float(__ldcg(&lig_best_arr[1 + oct]));
+                            if ((o_best < 1e19f && best_e > o_best + prune_margin1) || (g_best < 1e19f && best_e > g_best + 2.0f * prune_margin1))
+                                pruned = true;
+                        } else if (mid_step2 > 0 && mc_step == mid_step2 && prune_margin2 > 0.0f) {
+                            int oct = ((best_dst[0] >= box_cx) ? 1 : 0) | ((best_dst[1] >= box_cy) ? 2 : 0) | ((best_dst[2] >= box_cz) ? 4 : 0);
+                            float g_best = ord_to_float(__ldcg(&lig_best_arr[0]));
+                            float o_best = ord_to_float(__ldcg(&lig_best_arr[1 + oct]));
+                            if ((o_best < 1e19f && best_e > o_best + prune_margin2) || (g_best < 1e19f && best_e > g_best + 2.0f * prune_margin2))
+                                pruned = true;
+                        }
+                    }
+                    if (!pruned && mc_step < eff_depth) {
                         v_intra=10.0f; v_grid=v_grid_exp; bfgs_max_it=n_exp;
                         mutate_into_x(mc_step);
                         for (int i=0;i<7+nt;++i) x_eval[i]=x[i];
@@ -2286,8 +2331,8 @@ void launch_accurate_vina_mc_stream(
         return;
     }
 
-    // Fast Group-A Batch Path (no pruning, fast_exp==0): bs=512 (XXS/S), bs=256 (M), bs=128 (L)!
-    if (force_bpl >= 0 && mid_frac1 <= 0.0f && mid_frac2 <= 0.0f && fast_exp == 0) {
+    // Fast Group-A Batch Path (supports 8-octant spatial pruning!): bs=512 (XXS/S), bs=256 (M), bs=128 (L)!
+    if (force_bpl >= 0 && fast_exp == 0) {
         #define LAUNCH_FB(MA, MT, MR, MP, BS, MB) do { \
             int bpl_def = max(1, (chains_per_lig + (BS) - 1) / (BS)); \
             int blocks_per_lig = (force_bpl > 0) ? force_bpl : bpl_def; \
@@ -2297,7 +2342,8 @@ void launch_accurate_vina_mc_stream(
                 all_rel_origin, all_rel_axis, all_pairs, n_ligands, chains_per_lig, base_search_depth, depth_per_rot, \
                 bfgs_explore_steps, bfgs_polish_steps, ls_trials, v_grid_exp, polish_raw_margin, \
                 mutate_mode, temp_init, temp_final, pol_start, \
-                g_lig_next_chain, base_seed, \
+                mid_frac1, prune_margin1, mid_frac2, prune_margin2, \
+                g_lig_next_chain, g_lig_best_ord, base_seed, \
                 box_cx, box_cy, box_cz, box_sx, box_sy, box_sz, out_energies, out_confs, out_conf_stride); \
         } while (0)
         if (bucket_id == -1) {

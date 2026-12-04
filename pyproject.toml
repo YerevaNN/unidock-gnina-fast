@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "unidock-gnina-fast"
-version = "0.3.2"
+version = "0.5.0"
 description = "Ultra-high-throughput GPU molecular docking (HyperVinaCUDA / FastVinaCUDA / Uni-Dock) and exact GNINA v1.3.3 3D-CNN rescoring."
 readme = "README.md"
 license = {text = "Apache-2.0"}
