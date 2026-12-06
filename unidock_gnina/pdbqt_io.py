@@ -54,7 +54,7 @@ AD_TO_SMT: dict[str, int] = {
     "O": 10, "OA": 13, "S": 14, "SA": 15, "P": 16,
     "F": 17, "Cl": 18, "CL": 18, "Br": 19, "BR": 19, "I": 20,
     "Mg": 21, "MG": 21, "Mn": 22, "MN": 22, "Zn": 23, "ZN": 23,
-    "Ca": 24, "CA": 24, "Fe": 25, "FE": 25, "M": 26, "B": 27, "Se": 14, "SE": 14,
+    "Ca": 24, "CA": 24, "Fe": 25, "FE": 25, "M": 26, "B": 27, "Se": 14, "SE": 14, "Si": 2, "SI": 2,
 }
 
 # Exact 28-channel mapping from GNINA v1.3.3 `dense_1.3.pt` (receptor: 0..13, ligand: 14..27).

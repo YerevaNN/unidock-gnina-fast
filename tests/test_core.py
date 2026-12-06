@@ -269,3 +269,81 @@ def test_accurate_mode_components():
             pi, sig, mu = model.encode_ligand_and_mdn(lx, lea, lei, ht)
         assert pi.shape == (3, 2, 10) and sig.shape == (3, 2, 10) and mu.shape == (3, 2, 10)
         assert torch.isfinite(pi).all() and torch.isfinite(sig).all() and torch.isfinite(mu).all()
+
+
+def test_ligand_prep_edge_cases():
+    """Regression tests for SMILES->PDBQT prep: >=7-membered rings, salts, protonation, IDs, CSV."""
+    try:
+        from rdkit import Chem
+        import meeko  # noqa: F401
+    except ImportError:
+        return
+
+    from unidock_gnina.ligand_prep import (
+        load_smiles_file,
+        prepare_smiles_batch,
+        protonate_smiles_ph74,
+        smiles_to_pdbqt,
+    )
+
+    # 1. Protonation chemistry rules (no over-protonation of piperazine/acylguanidine/cyanoguanidine/sulfinamide)
+    def _chg(smi: str) -> int:
+        m = Chem.MolFromSmiles(protonate_smiles_ph74(smi, ph=7.4, use_dimorphite=False))
+        assert m is not None
+        return int(Chem.GetFormalCharge(m))
+
+    assert _chg("C1CNCCN1") == 1                  # piperazine -> monocation (+1, not +2)
+    assert _chg("CN1CCN(C)CC1") == 1              # N,N'-dimethylpiperazine -> +1
+    assert _chg("NCCN") == 1                      # ethylenediamine -> +1
+    assert _chg("NCCCN") == 2                     # 1,3-diaminopropane (4 bonds) -> +2
+    assert _chg("CC(=O)N=C(N)N") == 0             # acylguanidine -> neutral
+    assert _chg("CN/C(=N\\C#N)NCCSCc1nc[nH]c1C") == 0  # cimetidine cyanoguanidine -> neutral
+    assert _chg("CS(=O)N") == 0                   # free sulfinamide -> neutral
+    assert _chg("FC(F)(F)CN") == 0                # beta-CF3 amine -> neutral
+    assert _chg("FC(F)(F)CCN") == 1               # gamma-CF3 amine -> +1
+    assert _chg("NC(=N)NCCC") == 1                # alkyl guanidine -> +1
+    assert _chg("CC(=O)O") == -1                  # carboxylic acid -> -1
+    assert _chg("CCN(CC)CC.Cl") == 1              # HCl salt desalted -> +1
+
+    # 2. >=7-membered rings, macrocycles, salts, boron, silicon, and bad SMILES in one batch
+    with tempfile.TemporaryDirectory() as tmp:
+        smiles = [
+            "COc1[nH]c2cccc3c2c1CCNC(=O)c1ccccc1-3",   # PARP1 7-membered fused lactam
+            "CN1C(=O)CN=C(c2ccccc2)c2cc(Cl)ccc21",     # benzodiazepine 7-membered ring
+            "CC1CCC(=O)CCCCCCCCCC1",                   # 14-membered macrocycle
+            "CCN(CC)CC.Cl",                            # HCl salt (must desalt, never crash)
+            "CC(=O)[O-].[Na+]",                        # Na+ salt (must desalt, never crash)
+            "OB(O)c1ccccc1",                           # boronic acid (MMFF=-1 -> UFF fallback)
+            "C[Si](C)(C)c1ccccc1",                     # organosilicon
+            "NOT_A_VALID_SMILES",                      # invalid SMILES (must fail cleanly, not crash batch)
+        ]
+        # Include unsafe/duplicate IDs to test filename sanitization & deduplication
+        ids = [
+            "parp1_06_1",
+            "benzo/7ring",
+            "macro..14",
+            "dup_id",
+            "dup_id",
+            "boron_1",
+            "silicon_1",
+            "bad_mol",
+        ]
+        paths, kept = prepare_smiles_batch(smiles, tmp, ligand_ids=ids, protonate_ph74=True, seed=2**32 + 7)
+        assert len(paths) == 7 and len(kept) == 7
+        assert "bad_mol" not in kept
+        assert "parp1_06_1" in kept
+        # All output files must stay inside `tmp`, have unique paths, and contain zero G0/CG0 dummy atoms
+        assert len(set(paths)) == 7
+        for p_out in paths:
+            assert os.path.commonpath([os.path.abspath(tmp), os.path.abspath(p_out)]) == os.path.abspath(tmp)
+            txt_out = open(p_out).read()
+            assert " G0" not in txt_out and "CG0" not in txt_out
+            assert txt_out.count("ROOT") >= 1
+
+        # 3. CSV loader handles quoted commas cleanly
+        csv_p = os.path.join(tmp, "mols.csv")
+        with open(csv_p, "w") as f:
+            f.write('smiles,id\n"CCO","mol,1"\n"c1ccccc1","mol_2"\n')
+        s_loaded, id_loaded = load_smiles_file(csv_p)
+        assert s_loaded == ["CCO", "c1ccccc1"]
+        assert id_loaded == ["mol,1", "mol_2"]

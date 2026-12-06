@@ -108,6 +108,7 @@ static inline int ad_to_smt(const char* s, int len) {
         if (c0 == 'C' && (c1 == 'a' || c1 == 'A')) return 24;
         if (c0 == 'F' && (c1 == 'e' || c1 == 'E')) return 25;
         if (c0 == 'S' && (c1 == 'e' || c1 == 'E')) return 14;
+        if (c0 == 'S' && (c1 == 'i' || c1 == 'I')) return 2;
     }
     return 26;
 }

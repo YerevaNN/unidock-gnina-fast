@@ -290,13 +290,22 @@ def dock_and_score(
         use_ph74 = (mode == "accurate") if protonate_ph74 is None else bool(protonate_ph74)
         tmp_prep = tempfile.mkdtemp(prefix="udg_smiles_prep_")
         try:
-            prep_paths, _ = prepare_smiles_batch(
-                smiles, tmp_prep, ligand_ids=ligand_ids,
+            all_ids = list(ligand_ids) if ligand_ids is not None else [f"lig_{i:06d}" for i in range(len(smiles))]
+            prep_paths, kept_ids = prepare_smiles_batch(
+                smiles, tmp_prep, ligand_ids=all_ids,
                 protonate_ph74=use_ph74, n_threads=parse_threads, seed=seed,
             )
+            kept_set = set(kept_ids)
+            failed_ids = [lid for lid in all_ids if lid not in kept_set]
+            if failed_ids and not quiet:
+                print(
+                    f"[unidock-gnina] WARNING: {len(failed_ids)}/{len(smiles)} SMILES failed 3D/PDBQT "
+                    f"preparation and were skipped (first few: {failed_ids[:5]})",
+                    flush=True,
+                )
             if not prep_paths:
                 raise ValueError("Failed to prepare any valid 3D ligand PDBQT from provided SMILES.")
-            return dock_and_score(
+            res = dock_and_score(
                 receptor_path=receptor_path, ligand_paths=prep_paths,
                 center=center, size=size, mode=mode, out_path=out_path,
                 save_poses_dir=save_poses_dir, unidock_bin=unidock_bin,
@@ -309,6 +318,10 @@ def dock_and_score(
                 precision=precision, batch_size=batch_size, scoring=scoring,
                 spacing=spacing, smiles=None, ligand_ids=None, protonate_ph74=None, quiet=quiet,
             )
+            if isinstance(res, dict):
+                res["n_input_smiles"] = len(smiles)
+                res["failed_ligand_ids"] = failed_ids
+            return res
         finally:
             shutil.rmtree(tmp_prep, ignore_errors=True)
     if not ligand_paths:
