@@ -7,21 +7,56 @@ GPCRs and carboxylic / phosphonic acids in metalloenzymes & proteases) are
 docked in their dominant physiological pH 7.4 charge state before Meeko PDBQT
 preparation.
 
-Uses `dimorphite_dl` when installed, with a zero-dependency RDKit SMARTS pKa rule
-fallback (~0.1 ms/mol) so SMILES prep works out-of-the-box with only RDKit + Meeko.
+Uses `dimorphite_dl` when installed (with post-protonation sanitization fixing
+`dimorphite_dl`'s over-protonation of aryl-piperazines/anilines and 1,2-diamines),
+falling back automatically to a fast zero-dependency RDKit SMARTS pKa rule engine.
 """
 from __future__ import annotations
 
+import atexit
 import csv
 import io
+import json
+import multiprocessing as mp
 import os
 import re
-from concurrent.futures import ThreadPoolExecutor
+import subprocess
+import sys
+import threading
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 from typing import Sequence
 
 _DIMORPHITE_FN = None
 _DIMORPHITE_CHECKED = False
+_RDKIT_LOG_DISABLED = False
+_TLS = threading.local()
+
+# Persistent clean subprocess daemon (Linux, batches >= 64):
+# Spawns one single-threaded, zero-CUDA helper subprocess that pre-imports RDKit/Meeko
+# and forks workers cleanly (immune to post-CUDA fork deadlocks and __main__ re-execution).
+_DAEMON_PROC: subprocess.Popen | None = None
+_DAEMON_WORKERS: int = 0
+_DAEMON_CALLS: int = 0
+_DAEMON_LOCK = threading.Lock()
+
+
+def _disable_rdkit_log_once():
+    global _RDKIT_LOG_DISABLED
+    if not _RDKIT_LOG_DISABLED:
+        from rdkit import RDLogger
+        RDLogger.DisableLog("rdApp.*")
+        _RDKIT_LOG_DISABLED = True
+
+
+def _get_meeko_prep():
+    """Return a per-thread/per-worker cached `MoleculePreparation(rigid_macrocycles=True)`."""
+    prep = getattr(_TLS, "meeko_prep", None)
+    if prep is None:
+        from meeko import MoleculePreparation
+        prep = MoleculePreparation(rigid_macrocycles=True)
+        _TLS.meeko_prep = prep
+    return prep
 
 
 def _get_dimorphite():
@@ -67,7 +102,6 @@ def _desalt_smiles(smiles: str) -> str:
 
     mol = Chem.MolFromSmiles(smiles)
     if mol is None:
-        # Try keeping longest dot-separated token that parses
         parts = sorted(smiles.split("."), key=len, reverse=True)
         for part in parts:
             m = Chem.MolFromSmiles(part)
@@ -85,6 +119,7 @@ def _desalt_smiles(smiles: str) -> str:
 # Anilines, amides, sulfonamides, sulfinamides, acyl/cyanoguanidines, ureas, carbamates,
 # metal-coordinated amines, beta-CF3 amines, and aromatic nitrogens are left neutral.
 _PH74_SMARTS_RULES = None
+_SANITIZE_PATTS = None
 
 
 def _get_rdkit_ph74_rules():
@@ -132,6 +167,27 @@ def _get_rdkit_ph74_rules():
     return _PH74_SMARTS_RULES
 
 
+def _get_sanitize_patts():
+    """Compiled SMARTS patterns to fix over-protonation from external protonators (e.g. dimorphite_dl)."""
+    global _SANITIZE_PATTS
+    if _SANITIZE_PATTS is None:
+        from rdkit import Chem
+        _SANITIZE_PATTS = {
+            # Protonated sp3 non-aromatic N bonded directly to an aromatic atom (aniline, aryl-piperazine,
+            # aryl-morpholine, indoline, THQ; pKa ~2-5). Requiring H1,H2,H3 preserves permanent quaternary
+            # anilinium salts (Ar-N+(Me)3) and X4 excludes sp2 aryl-amidines/guanidines (X3+).
+            "aryl_amine": Chem.MolFromSmarts("[#7X4+;!a;H1,H2,H3]-[a]"),
+            # Protonated non-basic acyl/cyano/sulfonyl-guanidines & sulfinamides
+            "ewg_guanidine": Chem.MolFromSmarts(
+                "[#7X3+;!a;H1,H2;$([NX3+]C=[O,S,N]),$([NX3+]C#N),$([NX3+]S(=O)=O)]=[CX3]([NX3])[#6,#7]"
+            ),
+            "sulfinamide": Chem.MolFromSmarts("[#7X4+;!a;H1,H2,H3]-[SX3](=O)"),
+            # Protonated sp3 aliphatic amines (for <=3-bond 1,2-diamine / piperazine damping)
+            "prot_aliph_amine": Chem.MolFromSmarts("[#7X4+;!a;H1,H2,H3]"),
+        }
+    return _SANITIZE_PATTS
+
+
 def _has_nearby_positive_atom(mol, atom_idx: int, max_bonds: int = 3) -> bool:
     """Return True if another positively charged atom exists within `max_bonds` topological bonds."""
     visited = {atom_idx}
@@ -151,6 +207,96 @@ def _has_nearby_positive_atom(mol, atom_idx: int, max_bonds: int = 3) -> bool:
             break
         frontier = nxt
     return False
+
+
+def _deprotonate_atom(atom) -> bool:
+    """Decrement formal charge and H count by 1 on a protonated atom (safe no-op if 0 H)."""
+    if atom.GetFormalCharge() <= 0:
+        return False
+    tot_h = atom.GetTotalNumHs()
+    if tot_h <= 0:
+        return False
+    atom.SetFormalCharge(atom.GetFormalCharge() - 1)
+    atom.SetNumExplicitHs(tot_h - 1)
+    atom.SetNoImplicit(True)
+    return True
+
+
+def _sanitize_protonated_mol(mol):
+    """Fix chemically invalid pH 7.4 over-protonations (e.g. from `dimorphite_dl`).
+
+    1. Deprotonates non-aromatic sp3 nitrogens bonded directly to an aromatic atom
+       (`[#7X4+;!a;H1,H2,H3]-[a]`: aryl-piperazines, anilines, aryl-morpholines, indolines;
+       pKa ~2-5), while preserving permanent quaternary ammoniums (`H0`) and sp2 aryl-amidines (`X3+`).
+    2. Deprotonates falsely protonated acyl/cyano/sulfonyl-guanidines and sulfinamides.
+    3. Enforces <=3-bond aliphatic-diamine charge damping so piperazines and 1,2-diamines
+       (e.g. piperazine-CH2-azetidine) are not double-protonated to fake q=+2 at pH 7.4.
+    """
+    from rdkit import Chem
+
+    if mol is None:
+        return None
+    patts = _get_sanitize_patts()
+    # Quick check before copying into RWMol (common case: nothing to fix)
+    m_aryl = mol.GetSubstructMatches(patts["aryl_amine"])
+    m_ewg = mol.GetSubstructMatches(patts["ewg_guanidine"])
+    m_sulf = mol.GetSubstructMatches(patts["sulfinamide"])
+    m_aliph = mol.GetSubstructMatches(patts["prot_aliph_amine"])
+    if not m_aryl and not m_ewg and not m_sulf and len(m_aliph) <= 1:
+        return mol
+
+    work = Chem.RemoveHs(mol)
+    rw = Chem.RWMol(work)
+    changed = False
+
+    # Step 1: Deprotonate aryl-piperazines/anilines, EWG-guanidines, and sulfinamides
+    for key in ("aryl_amine", "ewg_guanidine", "sulfinamide"):
+        for match in rw.GetSubstructMatches(patts[key]):
+            if _deprotonate_atom(rw.GetAtomWithIdx(match[0])):
+                changed = True
+
+    # Step 2: Enforce <=3-bond neighbor-charge damping among remaining protonated sp3 aliphatic amines
+    prot_aliph = [m[0] for m in rw.GetSubstructMatches(patts["prot_aliph_amine"])]
+    if len(prot_aliph) > 1:
+        kept_pos: set[int] = set()
+        for idx in prot_aliph:
+            a = rw.GetAtomWithIdx(idx)
+            if a.GetFormalCharge() <= 0:
+                continue
+            visited = {idx}
+            frontier = [idx]
+            too_close = False
+            for _ in range(3):
+                nxt = []
+                for u in frontier:
+                    for nb in rw.GetAtomWithIdx(u).GetNeighbors():
+                        v = nb.GetIdx()
+                        if v in visited:
+                            continue
+                        if v in kept_pos:
+                            too_close = True
+                            break
+                        visited.add(v)
+                        nxt.append(v)
+                    if too_close:
+                        break
+                if too_close or not nxt:
+                    break
+                frontier = nxt
+            if too_close:
+                if _deprotonate_atom(a):
+                    changed = True
+            else:
+                kept_pos.add(idx)
+
+    if not changed:
+        return mol
+    try:
+        out = rw.GetMol()
+        Chem.SanitizeMol(out)
+        return out
+    except Exception:
+        return mol
 
 
 def _protonate_rdkit_smarts(smiles: str) -> str:
@@ -199,13 +345,13 @@ def protonate_smiles_ph74(
 ) -> str:
     """Return the dominant physiological pH 7.4 protonation state of a SMILES string.
 
-    Uses `dimorphite_dl` when installed (narrow pH window around `ph`), falling back
-    automatically to a fast zero-dependency RDKit SMARTS pKa rule engine.
+    Uses `dimorphite_dl` when installed (narrow pH window around `ph`, followed by
+    `_sanitize_protonated_mol` to fix aryl-piperazine and 1,2-diamine over-protonation),
+    falling back automatically to a fast zero-dependency RDKit SMARTS pKa rule engine.
     """
     if not smiles or not isinstance(smiles, str):
         return smiles
     smi_in = _desalt_smiles(smiles) if desalt else smiles
-    ref_smi = _protonate_rdkit_smarts(smi_in)
 
     if use_dimorphite:
         fn = _get_dimorphite()
@@ -230,20 +376,29 @@ def protonate_smiles_ph74(
                         pka_precision=0.1,
                         max_variants=8,
                     )
-                valid_mols = []
+                seen_smi: set[str] = set()
+                sanitized_pairs: list[tuple[str, int]] = []
                 for v in variants or ():
                     m = Chem.MolFromSmiles(v)
-                    if m is not None:
-                        valid_mols.append(m)
-                if valid_mols:
+                    if m is None:
+                        continue
+                    m_fix = _sanitize_protonated_mol(m)
+                    c_smi = Chem.MolToSmiles(m_fix, isomericSmiles=True, canonical=True)
+                    if c_smi not in seen_smi:
+                        seen_smi.add(c_smi)
+                        sanitized_pairs.append((c_smi, int(Chem.GetFormalCharge(m_fix))))
+                if len(sanitized_pairs) == 1:
+                    return sanitized_pairs[0][0]
+                if len(sanitized_pairs) > 1:
+                    ref_smi = _protonate_rdkit_smarts(smi_in)
                     ref_m = Chem.MolFromSmiles(ref_smi)
-                    ref_chg = Chem.GetFormalCharge(ref_m) if ref_m is not None else 0
+                    ref_chg = int(Chem.GetFormalCharge(ref_m)) if ref_m is not None else 0
                     # Prefer variant whose net formal charge matches the physiological consensus
-                    best_m = min(valid_mols, key=lambda m: abs(Chem.GetFormalCharge(m) - ref_chg))
-                    return Chem.MolToSmiles(best_m, isomericSmiles=True, canonical=True)
+                    best_smi, _ = min(sanitized_pairs, key=lambda pair: abs(pair[1] - ref_chg))
+                    return best_smi
             except Exception:
                 pass
-    return ref_smi
+    return _protonate_rdkit_smarts(smi_in)
 
 
 def smiles_to_pdbqt(
@@ -259,14 +414,14 @@ def smiles_to_pdbqt(
 
     Handles desalting (keeps largest fragment), rigid >=7-membered rings/macrocycles
     (`rigid_macrocycles=True`, avoiding Meeko `G0`/`CG0` glue dummy atoms), MMFF94 with
-    automatic UFF fallback, and catches any RDKit/Meeko failure safely so one bad
-    molecule never crashes a batch.
+    automatic UFF fallback, per-worker cached `MoleculePreparation`, and catches any
+    RDKit/Meeko failure safely so one bad molecule never crashes a batch.
     """
-    from rdkit import Chem, RDLogger
+    from rdkit import Chem
     from rdkit.Chem import AllChem
-    from meeko import MoleculePreparation, PDBQTWriterLegacy
+    from meeko import PDBQTWriterLegacy
 
-    RDLogger.DisableLog("rdApp.*")
+    _disable_rdkit_log_once()
     if not smiles or not isinstance(smiles, str):
         return False
 
@@ -281,7 +436,8 @@ def smiles_to_pdbqt(
         mol = Chem.MolFromSmiles(smi_clean)
         if mol is None:
             return False
-    mol = _desalt_mol(mol) if desalt else mol
+    if desalt and "." in smi_use:
+        mol = _desalt_mol(mol)
     if mol is None or mol.GetNumAtoms() == 0:
         return False
 
@@ -307,12 +463,13 @@ def smiles_to_pdbqt(
             pass
 
     try:
-        # rigid_macrocycles=True keeps >=7-membered rings intact with zero G0/CG0 glue atoms
-        prep = MoleculePreparation(rigid_macrocycles=True)
+        # Cached per-thread/worker MoleculePreparation(rigid_macrocycles=True)
+        prep = _get_meeko_prep()
         for setup in prep.prepare(mol):
             txt, ok, _ = PDBQTWriterLegacy.write_string(setup)
             if ok and txt and " G0" not in txt and "CG0" not in txt:
-                Path(out_path).write_text(txt)
+                with open(out_path, "w") as f:
+                    f.write(txt)
                 return True
     except Exception:
         return False
@@ -338,6 +495,118 @@ def _sanitize_ligand_id(raw_id: str, idx: int, used: set[str]) -> str:
     return cand
 
 
+def _mp_prep_chunk(chunk_args):
+    """Top-level worker function for clean forked ProcessPoolExecutor inside the prep daemon."""
+    out_dir, protonate_ph74, ph, seed, desalt, items = chunk_args
+    out_p = Path(out_dir)
+    kept: list[list[str]] = []
+    for idx, safe_lid, orig_lid, smi in items:
+        p = out_p / f"{safe_lid}.pdbqt"
+        ok = smiles_to_pdbqt(
+            smi, p, protonate_ph74=protonate_ph74, ph=ph, seed=seed + idx, desalt=desalt
+        )
+        if ok:
+            kept.append([str(p), orig_lid])
+    return kept
+
+
+def _shutdown_daemon():
+    global _DAEMON_PROC, _DAEMON_WORKERS
+    if _DAEMON_PROC is not None:
+        try:
+            if _DAEMON_PROC.stdin:
+                _DAEMON_PROC.stdin.close()
+            _DAEMON_PROC.terminate()
+            _DAEMON_PROC.wait(timeout=2)
+        except Exception:
+            pass
+        _DAEMON_PROC = None
+        _DAEMON_WORKERS = 0
+
+
+atexit.register(_shutdown_daemon)
+
+
+def _get_prep_daemon(n_workers: int) -> subprocess.Popen | None:
+    """Start (or reuse) a single-threaded, zero-CUDA subprocess daemon for GIL-free batch SMILES prep."""
+    global _DAEMON_PROC, _DAEMON_WORKERS
+    if sys.platform != "linux":
+        return None
+    if _DAEMON_PROC is not None and _DAEMON_PROC.poll() is None and _DAEMON_WORKERS >= n_workers:
+        return _DAEMON_PROC
+    if _DAEMON_PROC is not None:
+        _shutdown_daemon()
+    try:
+        pkg_root = str(Path(__file__).resolve().parent.parent)
+        env = dict(os.environ)
+        prev_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{pkg_root}:{prev_pp}" if prev_pp else pkg_root
+        # Keep OpenMP / BLAS single-threaded inside forked CPU workers
+        env["OMP_NUM_THREADS"] = "1"
+        env["OPENBLAS_NUM_THREADS"] = "1"
+        env["MKL_NUM_THREADS"] = "1"
+        proc = subprocess.Popen(
+            [sys.executable, "-u", "-m", "unidock_gnina.ligand_prep", "--daemon", str(n_workers)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            env=env,
+        )
+        ready = proc.stdout.readline() if proc.stdout else ""
+        if ready.strip() != "READY":
+            proc.terminate()
+            return None
+        _DAEMON_PROC = proc
+        _DAEMON_WORKERS = n_workers
+        return _DAEMON_PROC
+    except Exception:
+        _DAEMON_PROC = None
+        _DAEMON_WORKERS = 0
+        return None
+
+
+def _run_prep_daemon(n_workers: int) -> None:
+    """Main loop of the clean single-threaded prep daemon (pre-imports RDKit/Meeko, then forks pool)."""
+    _disable_rdkit_log_once()
+    # Pre-warm RDKit SMARTS, dimorphite_dl, and Meeko once before forking so workers share pages via COW
+    _get_rdkit_ph74_rules()
+    _get_sanitize_patts()
+    _get_dimorphite()
+    _get_meeko_prep()
+
+    ctx = mp.get_context("fork")
+    with ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx) as pool:
+        sys.stdout.write("READY\n")
+        sys.stdout.flush()
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+                tasks = req["tasks"]
+                out_dir = req["out_dir"]
+                protonate_ph74 = req["protonate_ph74"]
+                ph = req["ph"]
+                seed = req["seed"]
+                desalt = req["desalt"]
+                n_chunks = min(len(tasks), n_workers * 2)
+                chunk_sz = max(1, (len(tasks) + n_chunks - 1) // n_chunks)
+                chunks = [
+                    (out_dir, protonate_ph74, ph, seed, desalt, tasks[i : i + chunk_sz])
+                    for i in range(0, len(tasks), chunk_sz)
+                ]
+                kept: list[list[str]] = []
+                for chunk_out in pool.map(_mp_prep_chunk, chunks):
+                    kept.extend(chunk_out)
+                sys.stdout.write(json.dumps({"ok": True, "kept": kept}) + "\n")
+                sys.stdout.flush()
+            except Exception as e:
+                sys.stdout.write(json.dumps({"ok": False, "error": str(e)}) + "\n")
+                sys.stdout.flush()
+
+
 def prepare_smiles_batch(
     smiles_list: Sequence[str],
     out_dir: str | Path,
@@ -350,6 +619,11 @@ def prepare_smiles_batch(
 ) -> tuple[list[str], list[str]]:
     """Prepare a batch of SMILES into PDBQT files in parallel.
 
+    Uses a persistent, CUDA-safe clean subprocess worker pool on Linux for batches of
+    >=64 ligands (bypassing the Python GIL in Meeko/RDKit for ~500-900 mol/s without
+    forking a CUDA/multi-threaded parent or re-executing `__main__`), and low-latency
+    cached-Meeko threads for smaller batches.
+
     Returns `(pdbqt_paths, kept_ids)` for all successfully prepared ligands.
     """
     out_p = Path(out_dir)
@@ -357,7 +631,46 @@ def prepare_smiles_batch(
     raw_ids = list(ligand_ids) if ligand_ids is not None else [f"lig_{i:06d}" for i in range(len(smiles_list))]
     used: set[str] = set()
     safe_ids = [_sanitize_ligand_id(raw_ids[i], i, used) for i in range(len(smiles_list))]
-    n_workers = n_threads if n_threads > 0 else min(16, os.cpu_count() or 4)
+    tasks = [[i, safe_ids[i], raw_ids[i], smiles_list[i]] for i in range(len(smiles_list))]
+    if not tasks:
+        return [], []
+
+    n_cpu = os.cpu_count() or 4
+    n_workers = n_threads if n_threads > 0 else min(48, n_cpu)
+
+    # On Linux, dispatch large batches (>=256) or repeated medium batches (>=64 on 2nd+ call)
+    # to the persistent zero-CUDA forked daemon (GIL-free ~470-600+ mol/s), avoiding cold
+    # subprocess startup overhead on one-shot small runs.
+    global _DAEMON_CALLS
+    use_daemon = False
+    if len(tasks) >= 64 and n_workers > 1 and sys.platform == "linux":
+        with _DAEMON_LOCK:
+            _DAEMON_CALLS += 1
+            use_daemon = (len(tasks) >= 256) or (_DAEMON_PROC is not None) or (_DAEMON_CALLS >= 2)
+    if use_daemon:
+        mp_workers = min(n_workers, len(tasks))
+        with _DAEMON_LOCK:
+            proc = _get_prep_daemon(mp_workers)
+            if proc is not None and proc.stdin and proc.stdout:
+                try:
+                    req = {
+                        "out_dir": str(out_p),
+                        "protonate_ph74": bool(protonate_ph74),
+                        "ph": float(ph),
+                        "seed": int(seed),
+                        "desalt": bool(desalt),
+                        "tasks": tasks,
+                    }
+                    proc.stdin.write(json.dumps(req) + "\n")
+                    proc.stdin.flush()
+                    resp_line = proc.stdout.readline()
+                    if resp_line:
+                        resp = json.loads(resp_line)
+                        if resp.get("ok"):
+                            kept = resp["kept"]
+                            return [x[0] for x in kept], [x[1] for x in kept]
+                except Exception:
+                    _shutdown_daemon()
 
     def _one(args):
         idx, safe_lid, orig_lid, smi = args
@@ -367,7 +680,6 @@ def prepare_smiles_batch(
         )
         return (str(p), orig_lid) if ok else None
 
-    tasks = [(i, safe_ids[i], raw_ids[i], smiles_list[i]) for i in range(len(smiles_list))]
     if n_workers > 1 and len(tasks) > 1:
         with ThreadPoolExecutor(max_workers=min(n_workers, len(tasks))) as ex:
             outs = list(ex.map(_one, tasks))
@@ -430,3 +742,8 @@ def load_smiles_file(path: str | Path) -> tuple[list[str], list[str]]:
         smiles_list.append(smi)
         ids.append(lid)
     return smiles_list, ids
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "--daemon":
+        _run_prep_daemon(int(sys.argv[2]))

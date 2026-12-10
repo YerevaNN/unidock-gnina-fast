@@ -347,3 +347,73 @@ def test_ligand_prep_edge_cases():
         s_loaded, id_loaded = load_smiles_file(csv_p)
         assert s_loaded == ["CCO", "c1ccccc1"]
         assert id_loaded == ["mol,1", "mol_2"]
+
+
+def test_issue1_aryl_piperazine_dimorphite_sanitization():
+    """Regression test for GitHub Issue #1: dimorphite_dl double-protonating aryl-piperazines."""
+    try:
+        from rdkit import Chem
+    except ImportError:
+        return
+
+    import unidock_gnina.ligand_prep as lp
+
+    def _chg(smi: str) -> int:
+        m = Chem.MolFromSmiles(smi)
+        assert m is not None
+        return int(Chem.GetFormalCharge(m))
+
+    # 1. Built-in RDKit SMARTS protonator on all three Issue #1 reproducers
+    arpip_29 = "FC(F)(F)c1cccc(N2CCN(CC3CN3)CC2)c1"
+    arpip_31 = "FC(F)(F)c1cccc(N2CCN(CC3N=CNO3)CC2)c1"
+    mcpp = "Clc1cccc(N2CCNCC2)c1"
+    assert _chg(lp.protonate_smiles_ph74(arpip_29, use_dimorphite=False)) == 1
+    assert _chg(lp.protonate_smiles_ph74(arpip_31, use_dimorphite=False)) == 1
+    assert _chg(lp.protonate_smiles_ph74(mcpp, use_dimorphite=False)) == 1
+
+    # 2. Direct _sanitize_protonated_mol checks on buggy dimorphite_dl q=+2 outputs
+    buggy_cases = [
+        ("Clc1cccc([NH+]2CC[NH2+]CC2)c1", 1),                           # mCPP double-protonated
+        ("FC(F)(F)c1cccc([NH+]2CC[NH+](CC3CN3)CC2)c1", 1),              # 5ht1b_arpip_29 aryl-N + pip-N
+        ("FC(F)(F)c1cccc(N2CC[NH+](CC3C[NH2+]3)CC2)c1", 1),             # 5ht1b_arpip_29 1,2-diamine (pip-N + azetidine-N)
+        ("FC(F)(F)c1cccc([NH+]2CC[NH+](CC3C[NH2+]3)CC2)c1", 1),         # 5ht1b_arpip_29 triple-protonated -> +1
+        ("FC(F)(F)c1cccc([NH+]2CC[NH+](CC3N=CNO3)CC2)c1", 1),           # 5ht1b_arpip_31 aryl-N + pip-N
+        ("c1ccc([NH+]2CCOCC2)cc1", 0),                                  # aryl-morpholine -> neutral
+        ("c1ccc2c(c1)CC[NH2+]2", 0),                                    # indoline -> neutral
+        ("C[N+](C)(C)c1ccccc1", 1),                                     # permanent quaternary anilinium -> MUST stay +1!
+        ("CC(N)=[NH+]c1ccccc1", 1),                                     # sp2 aryl-amidine -> MUST stay +1!
+        ("CC(=O)[NH+]=C(N)N", 0),                                       # acylguanidine -> neutral
+        ("CS([NH3+])=O", 0),                                            # sulfinamide -> neutral
+        ("[NH3+]CCCC[NH3+]", 2),                                        # 1,4-diaminobutane (5 bonds) -> stays +2!
+    ]
+    for smi_in, expected_q in buggy_cases:
+        fixed = lp._sanitize_protonated_mol(Chem.MolFromSmiles(smi_in))
+        assert fixed is not None
+        assert int(Chem.GetFormalCharge(fixed)) == expected_q, f"{smi_in} -> {Chem.MolToSmiles(fixed)} (expected q={expected_q})"
+
+    # 3. End-to-end mocked dimorphite_dl path in protonate_smiles_ph74
+    fake_map = {
+        mcpp: ["Clc1cccc([NH+]2CC[NH2+]CC2)c1"],
+        arpip_29: [
+            "FC(F)(F)c1cccc([NH+]2CC[NH+](CC3CN3)CC2)c1",
+            "FC(F)(F)c1cccc(N2CC[NH+](CC3C[NH2+]3)CC2)c1",
+        ],
+        arpip_31: ["FC(F)(F)c1cccc([NH+]2CC[NH+](CC3N=CNO3)CC2)c1"],
+    }
+
+    def _fake_dimorphite(smi, ph_min=7.3, ph_max=7.5, precision=0.1, max_variants=8):
+        return fake_map.get(smi, [smi])
+
+    orig_fn, orig_checked = lp._DIMORPHITE_FN, lp._DIMORPHITE_CHECKED
+    try:
+        lp._DIMORPHITE_FN = _fake_dimorphite
+        lp._DIMORPHITE_CHECKED = True
+        for smi in (mcpp, arpip_29, arpip_31):
+            out = lp.protonate_smiles_ph74(smi, ph=7.4, use_dimorphite=True)
+            assert _chg(out) == 1, f"Mocked dimorphite failed for {smi}: got {out}"
+            # Verify no protonated aryl-N remains
+            m_out = Chem.MolFromSmiles(out)
+            assert not m_out.HasSubstructMatch(Chem.MolFromSmarts("[#7X4+;!a;H1,H2,H3]-[a]"))
+    finally:
+        lp._DIMORPHITE_FN = orig_fn
+        lp._DIMORPHITE_CHECKED = orig_checked
