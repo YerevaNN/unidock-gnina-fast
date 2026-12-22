@@ -504,18 +504,225 @@ def _sanitize_ligand_id(raw_id: str, idx: int, used: set[str]) -> str:
     return cand
 
 
+def _normalize_n_confs(n_confs: int | str | None) -> int | str:
+    """Validate and normalize `n_confs` ('auto' or integer >= 1)."""
+    if n_confs is None:
+        return 1
+    if isinstance(n_confs, str):
+        s = n_confs.strip().lower()
+        if s == "auto":
+            return "auto"
+        try:
+            n_confs = int(s)
+        except ValueError as exc:
+            raise ValueError(f"Invalid n_confs={n_confs!r}; expected 'auto' or integer >= 1.") from exc
+    if isinstance(n_confs, bool) or not isinstance(n_confs, int) or n_confs < 1:
+        raise ValueError(f"Invalid n_confs={n_confs!r}; expected 'auto' or integer >= 1.")
+    return int(n_confs)
+
+
+def _ring_complexity(mol: "Chem.Mol") -> tuple[int, int]:
+    """Return (n_non_aromatic_rings, max_non_aromatic_ring_size) for heavy-atom mol."""
+    ri = mol.GetRingInfo()
+    n_non_arom = 0
+    max_sz = 0
+    for ring in ri.AtomRings():
+        if not all(mol.GetAtomWithIdx(i).GetIsAromatic() for i in ring):
+            n_non_arom += 1
+            if len(ring) > max_sz:
+                max_sz = len(ring)
+    return n_non_arom, max_sz
+
+
+def smiles_to_pdbqt_confs(
+    smiles: str,
+    out_dir: str | Path,
+    safe_lid: str,
+    n_confs: int | str = "auto",
+    protonate_ph74: bool = True,
+    ph: float = 7.4,
+    seed: int = 42,
+    use_dimorphite: bool = True,
+    desalt: bool = True,
+) -> list[str]:
+    """Convert SMILES into 1..K ring-RMSD-diverse 3D PDBQT conformers.
+
+    - `n_confs=1`: single ETKDGv3 conformer (`{safe_lid}.pdbqt`), bit-identical to `smiles_to_pdbqt`.
+    - `n_confs="auto"`: ring-aware adaptive conformer count (1 for flat/acyclic molecules whose
+      rotatable bonds are already sampled by torsional MC; up to 2 for 1 non-aromatic 5-6 ring;
+      up to 4 for >=7-membered macrocycles or >=2 non-aromatic rings).
+    - `n_confs=K` (int > 1): up to K diverse ETKDGv3 conformers pruned by ring/heavy-atom RMSD.
+    """
+    eff = _normalize_n_confs(n_confs)
+    out_p = Path(out_dir)
+    if eff == 1:
+        p = out_p / f"{safe_lid}.pdbqt"
+        ok = smiles_to_pdbqt(
+            smiles, p, protonate_ph74=protonate_ph74, ph=ph,
+            seed=seed, use_dimorphite=use_dimorphite, desalt=desalt,
+        )
+        return [str(p)] if ok else []
+
+    from rdkit import Chem
+    from rdkit.Chem import AllChem, rdMolAlign
+    from meeko import PDBQTWriterLegacy
+
+    _disable_rdkit_log_once()
+    if not smiles or not isinstance(smiles, str):
+        return []
+
+    smi_clean = _desalt_smiles(smiles) if desalt else smiles
+    smi_use = (
+        protonate_smiles_ph74(smi_clean, ph=ph, use_dimorphite=use_dimorphite, desalt=False)
+        if protonate_ph74
+        else smi_clean
+    )
+    mol = Chem.MolFromSmiles(smi_use)
+    if mol is None:
+        mol = Chem.MolFromSmiles(smi_clean)
+        if mol is None:
+            return []
+    if desalt and "." in smi_use:
+        mol = _desalt_mol(mol)
+    if mol is None or mol.GetNumAtoms() == 0:
+        return []
+
+    n_non_arom, max_rsz = _ring_complexity(mol)
+    if eff == "auto":
+        if max_rsz >= 7 or n_non_arom >= 2:
+            target_k, n_pool = 4, 24
+        elif n_non_arom == 1:
+            target_k, n_pool = 2, 12
+        else:
+            # 0 non-aromatic rings: torsional MC samples all acyclic torsions freely -> fast 1-conf path
+            p = out_p / f"{safe_lid}.pdbqt"
+            ok = smiles_to_pdbqt(
+                smiles, p, protonate_ph74=protonate_ph74, ph=ph,
+                seed=seed, use_dimorphite=use_dimorphite, desalt=desalt,
+            )
+            return [str(p)] if ok else []
+    else:
+        target_k = int(eff)
+        n_pool = max(12, target_k * 6)
+
+    mol_h = Chem.AddHs(mol)
+    seed_32 = (int(seed) & 0x7FFFFFFF) or 1
+    params = AllChem.ETKDGv3()
+    params.randomSeed = seed_32
+    params.useSmallRingTorsions = True
+    params.pruneRmsThresh = 0.25
+    params.numThreads = 1
+    try:
+        cids = list(AllChem.EmbedMultipleConfs(mol_h, numConfs=n_pool, params=params))
+    except RuntimeError:
+        cids = []
+    if not cids:
+        try:
+            cids = list(
+                AllChem.EmbedMultipleConfs(
+                    mol_h, numConfs=target_k, randomSeed=seed_32, useRandomCoords=True
+                )
+            )
+        except RuntimeError:
+            cids = []
+    if not cids:
+        return []
+
+    energies: list[tuple[float, int]] = []
+    mmff_props = None
+    try:
+        mmff_props = AllChem.MMFFGetMoleculeProperties(mol_h)
+    except Exception:
+        mmff_props = None
+    for cid in cids:
+        e = 0.0
+        try:
+            if mmff_props is not None:
+                ff = AllChem.MMFFGetMoleculeForceField(mol_h, mmff_props, confId=cid)
+                if ff is not None:
+                    ff.Minimize(maxIts=150)
+                    e = float(ff.CalcEnergy())
+            else:
+                ff = AllChem.UFFGetMoleculeForceField(mol_h, confId=cid)
+                if ff is not None:
+                    ff.Minimize(maxIts=150)
+                    e = float(ff.CalcEnergy())
+        except Exception:
+            pass
+        energies.append((e, cid))
+    energies.sort(key=lambda x: x[0])
+
+    ring_atoms = sorted(
+        {
+            i
+            for r in mol.GetRingInfo().AtomRings()
+            if not all(mol.GetAtomWithIdx(a).GetIsAromatic() for a in r)
+            for i in r
+        }
+    )
+    heavy_atoms = [a.GetIdx() for a in mol_h.GetAtoms() if a.GetAtomicNum() > 1]
+    use_atoms = ring_atoms if len(ring_atoms) >= 4 else heavy_atoms
+    rmsd_thresh = 0.25 if len(ring_atoms) >= 4 else 0.75
+
+    mol_noh = Chem.RemoveHs(mol_h, sanitize=False)
+    selected = [energies[0][1]]
+    for _, cid in energies[1:]:
+        if len(selected) >= target_k:
+            break
+        diverse = True
+        for scid in selected:
+            try:
+                amap = [(i, i) for i in use_atoms]
+                r = rdMolAlign.GetBestRMS(mol_noh, mol_noh, prbId=cid, refId=scid, map=[amap])
+            except Exception:
+                r = 0.0
+            if r < rmsd_thresh:
+                diverse = False
+                break
+        if diverse:
+            selected.append(cid)
+
+    prep = _get_meeko_prep()
+    written: list[str] = []
+    for ci, cid in enumerate(selected):
+        m_one = Chem.Mol(mol_h)
+        m_one.RemoveAllConformers()
+        m_one.AddConformer(mol_h.GetConformer(cid), assignId=True)
+        fname = f"{safe_lid}.pdbqt" if len(selected) == 1 else f"{safe_lid}__conf{ci}.pdbqt"
+        p_out = out_p / fname
+        try:
+            for setup in prep.prepare(m_one):
+                txt, ok, _ = PDBQTWriterLegacy.write_string(setup)
+                if ok and txt and " G0" not in txt and "CG0" not in txt and "nan" not in txt.lower():
+                    with open(p_out, "w") as f:
+                        f.write(txt)
+                    written.append(str(p_out))
+                    break
+        except Exception:
+            continue
+    return written
+
+
 def _mp_prep_chunk(chunk_args):
     """Top-level worker function for clean forked ProcessPoolExecutor inside the prep daemon."""
-    out_dir, protonate_ph74, ph, seed, desalt, items = chunk_args
+    out_dir, protonate_ph74, ph, seed, desalt, n_confs, items = chunk_args
     out_p = Path(out_dir)
     kept: list[list[str]] = []
     for idx, safe_lid, orig_lid, smi in items:
-        p = out_p / f"{safe_lid}.pdbqt"
-        ok = smiles_to_pdbqt(
-            smi, p, protonate_ph74=protonate_ph74, ph=ph, seed=seed + idx, desalt=desalt
-        )
-        if ok:
-            kept.append([str(p), orig_lid])
+        if n_confs == 1:
+            p = out_p / f"{safe_lid}.pdbqt"
+            ok = smiles_to_pdbqt(
+                smi, p, protonate_ph74=protonate_ph74, ph=ph, seed=seed + idx, desalt=desalt
+            )
+            if ok:
+                kept.append([str(p), orig_lid])
+        else:
+            cpaths = smiles_to_pdbqt_confs(
+                smi, out_p, safe_lid, n_confs=n_confs,
+                protonate_ph74=protonate_ph74, ph=ph, seed=seed + idx, desalt=desalt,
+            )
+            for cp in cpaths:
+                kept.append([cp, orig_lid])
     return kept
 
 
@@ -600,10 +807,11 @@ def _run_prep_daemon(n_workers: int) -> None:
                 ph = req["ph"]
                 seed = req["seed"]
                 desalt = req["desalt"]
+                n_confs = req.get("n_confs", 1)
                 n_chunks = min(len(tasks), n_workers * 2)
                 chunk_sz = max(1, (len(tasks) + n_chunks - 1) // n_chunks)
                 chunks = [
-                    (out_dir, protonate_ph74, ph, seed, desalt, tasks[i : i + chunk_sz])
+                    (out_dir, protonate_ph74, ph, seed, desalt, n_confs, tasks[i : i + chunk_sz])
                     for i in range(0, len(tasks), chunk_sz)
                 ]
                 kept: list[list[str]] = []
@@ -625,6 +833,7 @@ def prepare_smiles_batch(
     n_threads: int = 0,
     seed: int = 42,
     desalt: bool = True,
+    n_confs: int | str = 1,
 ) -> tuple[list[str], list[str]]:
     """Prepare a batch of SMILES into PDBQT files in parallel.
 
@@ -633,8 +842,14 @@ def prepare_smiles_batch(
     forking a CUDA/multi-threaded parent or re-executing `__main__`), and low-latency
     cached-Meeko threads for smaller batches.
 
-    Returns `(pdbqt_paths, kept_ids)` for all successfully prepared ligands.
+    When `n_confs=1` (default), writes one PDBQT per ligand (`{safe_id}.pdbqt`).
+    When `n_confs="auto"` or `n_confs > 1`, generates up to K ring-diverse conformers
+    per ligand (`{safe_id}__conf{i}.pdbqt`); `kept_ids` contains the corresponding parent
+    ligand ID for each written PDBQT path (1-to-1 aligned with `pdbqt_paths`).
+
+    Returns `(pdbqt_paths, kept_ids)` for all successfully prepared ligands/conformers.
     """
+    eff_n_confs = _normalize_n_confs(n_confs)
     out_p = Path(out_dir)
     out_p.mkdir(parents=True, exist_ok=True)
     raw_ids = list(ligand_ids) if ligand_ids is not None else [f"lig_{i:06d}" for i in range(len(smiles_list))]
@@ -668,6 +883,7 @@ def prepare_smiles_batch(
                         "ph": float(ph),
                         "seed": int(seed),
                         "desalt": bool(desalt),
+                        "n_confs": eff_n_confs,
                         "tasks": tasks,
                     }
                     proc.stdin.write(json.dumps(req) + "\n")
@@ -683,11 +899,17 @@ def prepare_smiles_batch(
 
     def _one(args):
         idx, safe_lid, orig_lid, smi = args
-        p = out_p / f"{safe_lid}.pdbqt"
-        ok = smiles_to_pdbqt(
-            smi, p, protonate_ph74=protonate_ph74, ph=ph, seed=seed + idx, desalt=desalt
+        if eff_n_confs == 1:
+            p = out_p / f"{safe_lid}.pdbqt"
+            ok = smiles_to_pdbqt(
+                smi, p, protonate_ph74=protonate_ph74, ph=ph, seed=seed + idx, desalt=desalt
+            )
+            return [(str(p), orig_lid)] if ok else []
+        cpaths = smiles_to_pdbqt_confs(
+            smi, out_p, safe_lid, n_confs=eff_n_confs,
+            protonate_ph74=protonate_ph74, ph=ph, seed=seed + idx, desalt=desalt,
         )
-        return (str(p), orig_lid) if ok else None
+        return [(cp, orig_lid) for cp in cpaths]
 
     if n_workers > 1 and len(tasks) > 1:
         with ThreadPoolExecutor(max_workers=min(n_workers, len(tasks))) as ex:
@@ -696,10 +918,10 @@ def prepare_smiles_batch(
         outs = [_one(t) for t in tasks]
 
     paths, kept_ids = [], []
-    for item in outs:
-        if item is not None:
-            paths.append(item[0])
-            kept_ids.append(item[1])
+    for chunk in outs:
+        for p_str, orig_lid in chunk:
+            paths.append(p_str)
+            kept_ids.append(orig_lid)
     return paths, kept_ids
 
 

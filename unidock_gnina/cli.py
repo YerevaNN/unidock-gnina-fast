@@ -60,6 +60,7 @@ Examples:
     ap.add_argument("--smiles", nargs="+", help="One or more inline SMILES strings to auto-prepare and dock.")
     ap.add_argument("--protonate-ph74", action="store_true", help="Force physiological pH 7.4 protonation for SMILES inputs (default ON in --mode accurate).")
     ap.add_argument("--no-protonate", action="store_true", help="Disable pH 7.4 protonation for SMILES inputs.")
+    ap.add_argument("--n-confs", default=None, help="Starting 3D conformers per SMILES: integer >=1 or 'auto' (ring-aware 1/2/4; default 'auto' in --mode accurate, 1 in other modes).")
 
     box = ap.add_argument_group("Binding pocket box (specify --center + --size OR --autobox-ligand)")
     box.add_argument("--center", nargs=3, type=float, metavar=("X", "Y", "Z"))
@@ -134,6 +135,7 @@ Examples:
         smiles=smiles_list,
         ligand_ids=smi_ids,
         protonate_ph74=ph74_opt,
+        n_confs=args.n_confs,
         center=center,
         size=size,
         mode=args.mode,

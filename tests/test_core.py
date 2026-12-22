@@ -455,3 +455,101 @@ def test_embed_molecule_runtime_error_fallback(tmp_path):
         assert not out_fail.exists()
     finally:
         AllChem.EmbedMolecule = orig_embed
+
+
+def test_configurable_n_confs_and_adaptive_ring_selection(tmp_path):
+    """Verify configurable n_confs ('auto' / int) in ligand_prep and pipeline aggregation."""
+    import pytest
+    from unidock_gnina import ligand_prep as lp
+    from unidock_gnina import pipeline as pl
+
+    assert lp._normalize_n_confs(None) == 1
+    assert lp._normalize_n_confs(1) == 1
+    assert lp._normalize_n_confs("4") == 4
+    assert lp._normalize_n_confs("AUTO") == "auto"
+    for bad in (0, -2, True, "bad"):
+        with pytest.raises(ValueError):
+            lp._normalize_n_confs(bad)
+
+    # 1. Adaptive 'auto': flat aromatic stays 1 conformer; flexible macrocycle produces >1 diverse conformers
+    flat_smi = "Cc1ccc(C(=O)Nc2ccccc2)cc1"       # 0 non-aromatic rings -> 1 conf
+    macro_smi = "O=C1CCCCCCCCCC(=O)NCC1"         # 14-membered macrocycle -> up to 4 diverse confs
+    sat2_smi = "O=C(N1CCCCC1)C2CCN(C3CCCC3)CC2"  # 3 non-aromatic rings -> up to 4 diverse confs
+
+    paths_auto, parents_auto = lp.prepare_smiles_batch(
+        [flat_smi, macro_smi, sat2_smi],
+        tmp_path / "auto",
+        ligand_ids=["flat", "macro", "sat2"],
+        protonate_ph74=False,
+        n_threads=2,
+        seed=42,
+        n_confs="auto",
+    )
+    by_p = {}
+    for p, pid in zip(paths_auto, parents_auto):
+        by_p.setdefault(pid, []).append(p)
+    assert len(by_p["flat"]) == 1 and by_p["flat"][0].endswith("flat.pdbqt")
+    assert 2 <= len(by_p["macro"]) <= 4
+    assert 2 <= len(by_p["sat2"]) <= 4
+    for p in paths_auto:
+        txt = open(p).read()
+        assert "ATOM" in txt and "nan" not in txt.lower() and " G0" not in txt
+
+    # 2. Explicit n_confs=1 produces exact single conformer even for macrocycle
+    paths_1, parents_1 = lp.prepare_smiles_batch(
+        [macro_smi], tmp_path / "one", ligand_ids=["macro"], protonate_ph74=False, n_confs=1,
+    )
+    assert len(paths_1) == 1 and parents_1 == ["macro"] and paths_1[0].endswith("macro.pdbqt")
+
+    # 3. Verify MODE_PRESETS defaults: accurate='auto', hyper=1
+    assert pl.MODE_PRESETS["accurate"]["n_confs"] == "auto"
+    assert pl.MODE_PRESETS["hyper"].get("n_confs", 1) == 1
+
+    # 4. Verify dock_and_score multi-conformer aggregation picks highest-scoring conformer & writes 1 pose/CSV row per ligand
+    orig_acc = pl.dock_and_score_accurate
+    def _mock_accurate(receptor_path, ligand_paths, center, size, save_poses_dir=None, **kwargs):
+        results = {}
+        for idx, lpth in enumerate(ligand_paths):
+            stem = os.path.splitext(os.path.basename(lpth))[0]
+            # Make conf1 beat conf0 for macro
+            bonus = 0.25 if stem.endswith("__conf1") else 0.0
+            results[stem] = {
+                "cnn_vs": 5.0 + bonus,
+                "cnn_score": 0.65 + bonus,
+                "cnn_affinity": 7.5,
+                "genscore": 30.0 + 5.0 * bonus,
+                "vina_affinity": -8.5,
+                "max_cnn_vs": 5.0 + bonus,
+                "n_modes": 10,
+            }
+            if save_poses_dir:
+                os.makedirs(save_poses_dir, exist_ok=True)
+                with open(os.path.join(save_poses_dir, f"{stem}_top1.pdbqt"), "w") as f:
+                    f.write(f"REMARK MOCK {stem}\nATOM      1  C   UNL     1       0.000   0.000   0.000  1.00  0.00     0.000 C \n")
+        return {"results": results, "n_total": len(ligand_paths), "n_scored": len(ligand_paths)}
+
+    out_csv = tmp_path / "agg_out.csv"
+    pose_dir = tmp_path / "agg_poses"
+    try:
+        pl.dock_and_score_accurate = _mock_accurate
+        res = pl.dock_and_score(
+            receptor_path="dummy_rec.pdbqt",
+            smiles=[flat_smi, macro_smi],
+            ligand_ids=["flat", "macro"],
+            mode="accurate",
+            n_confs="auto",
+            out_path=str(out_csv),
+            save_poses_dir=str(pose_dir),
+            quiet=True,
+        )
+        assert set(res["results"].keys()) == {"flat", "macro"}
+        assert res["results"]["flat"]["n_confs_docked"] == 1
+        assert res["results"]["macro"]["n_confs_docked"] >= 2
+        assert abs(res["results"]["macro"]["cnn_score"] - 0.90) < 1e-6
+        assert (pose_dir / "flat_top1.pdbqt").is_file()
+        assert (pose_dir / "macro_top1.pdbqt").is_file()
+        assert "macro__conf1" in (pose_dir / "macro_top1.pdbqt").read_text()
+        csv_lines = [ln for ln in out_csv.read_text().splitlines() if ln.strip()]
+        assert len(csv_lines) == 3  # header + 2 aggregated ligands
+    finally:
+        pl.dock_and_score_accurate = orig_acc

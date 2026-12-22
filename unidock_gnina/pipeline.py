@@ -45,6 +45,7 @@ MODE_PRESETS: dict[str, dict] = {
         "refine_lambda_vina": 2.0,
         "refine_steps": 50,
         "genscore_n_models": 3,
+        "n_confs": "auto",
     },
     "hyper": {
         "backend": "fastvina_cuda",
@@ -273,6 +274,7 @@ def dock_and_score(
     smiles: Sequence[str] | None = None,
     ligand_ids: Sequence[str] | None = None,
     protonate_ph74: bool | None = None,
+    n_confs: int | str | None = None,
     quiet: bool = False,
 ) -> dict:
     """Run GPU molecular docking + exact batched GNINA v1.3.3 3D-CNN rescoring.
@@ -285,17 +287,19 @@ def dock_and_score(
         raise ValueError(f"Unknown mode '{mode}'. Choose from {list(MODE_PRESETS.keys())}.")
     cfg = dict(MODE_PRESETS[mode])
     if smiles is not None:
-        import shutil, tempfile
-        from .ligand_prep import prepare_smiles_batch
+        from .ligand_prep import _normalize_n_confs, prepare_smiles_batch
         use_ph74 = (mode == "accurate") if protonate_ph74 is None else bool(protonate_ph74)
+        eff_n_confs = _normalize_n_confs(cfg.get("n_confs", 1) if n_confs is None else n_confs)
         tmp_prep = tempfile.mkdtemp(prefix="udg_smiles_prep_")
+        tmp_poses = tempfile.mkdtemp(prefix="udg_multiconf_poses_") if (eff_n_confs != 1 and save_poses_dir) else None
         try:
             all_ids = list(ligand_ids) if ligand_ids is not None else [f"lig_{i:06d}" for i in range(len(smiles))]
-            prep_paths, kept_ids = prepare_smiles_batch(
+            prep_paths, kept_parent_ids = prepare_smiles_batch(
                 smiles, tmp_prep, ligand_ids=all_ids,
                 protonate_ph74=use_ph74, n_threads=parse_threads, seed=seed,
+                n_confs=eff_n_confs,
             )
-            kept_set = set(kept_ids)
+            kept_set = set(kept_parent_ids)
             failed_ids = [lid for lid in all_ids if lid not in kept_set]
             if failed_ids and not quiet:
                 print(
@@ -305,10 +309,14 @@ def dock_and_score(
                 )
             if not prep_paths:
                 raise ValueError("Failed to prepare any valid 3D ligand PDBQT from provided SMILES.")
+
+            is_multiconf = (eff_n_confs != 1) and (len(prep_paths) != len(kept_set) or any("__conf" in os.path.basename(p) for p in prep_paths))
             res = dock_and_score(
                 receptor_path=receptor_path, ligand_paths=prep_paths,
-                center=center, size=size, mode=mode, out_path=out_path,
-                save_poses_dir=save_poses_dir, unidock_bin=unidock_bin,
+                center=center, size=size, mode=mode,
+                out_path=(None if is_multiconf else out_path),
+                save_poses_dir=(tmp_poses if is_multiconf else save_poses_dir),
+                unidock_bin=unidock_bin,
                 models_dir=models_dir, genscore_models_dir=genscore_models_dir,
                 refine_top1=refine_top1, use_maps=use_maps, maps_cache_dir=maps_cache_dir,
                 chunk_size=chunk_size, seed=seed, unidock_cpu=unidock_cpu,
@@ -316,14 +324,94 @@ def dock_and_score(
                 seed_agg=seed_agg, search_mode=search_mode, num_modes=num_modes,
                 min_rmsd=min_rmsd, energy_range=energy_range, cascade_topk=cascade_topk,
                 precision=precision, batch_size=batch_size, scoring=scoring,
-                spacing=spacing, smiles=None, ligand_ids=None, protonate_ph74=None, quiet=quiet,
+                spacing=spacing, smiles=None, ligand_ids=None, protonate_ph74=None,
+                n_confs=1, quiet=quiet,
             )
+
+            if is_multiconf and isinstance(res, dict) and "results" in res:
+                raw_results = res["results"]
+                by_parent: dict[str, list[tuple[str, dict]]] = defaultdict(list)
+                for cp, parent_id in zip(prep_paths, kept_parent_ids):
+                    stem = os.path.splitext(os.path.basename(cp))[0]
+                    if stem in raw_results:
+                        by_parent[parent_id].append((stem, raw_results[stem]))
+
+                def _conf_rank_key(row: dict) -> float:
+                    cs = row.get("cnn_score")
+                    gs = row.get("genscore")
+                    va = row.get("vina_affinity")
+                    if cs is not None and gs is not None:
+                        return float(cs) + 0.02 * float(gs) - (0.02 * float(va) if va is not None else 0.0)
+                    for k in ("max_cnn_vs", "cnn_vs", "cnn_score"):
+                        if row.get(k) is not None:
+                            return float(row[k])
+                    return -float(va) if va is not None else -1e9
+
+                agg_results: dict[str, dict] = {}
+                if save_poses_dir:
+                    os.makedirs(save_poses_dir, exist_ok=True)
+                for parent_id in all_ids:
+                    cands = by_parent.get(parent_id)
+                    if not cands:
+                        continue
+                    best_stem, best_row = max(cands, key=lambda x: _conf_rank_key(x[1]))
+                    merged = dict(best_row)
+                    valid_max_vs = [r.get("max_cnn_vs") for _, r in cands if r.get("max_cnn_vs") is not None]
+                    if valid_max_vs:
+                        merged["max_cnn_vs"] = max(valid_max_vs)
+                    merged["n_confs_docked"] = len(cands)
+                    agg_results[parent_id] = merged
+                    if save_poses_dir and tmp_poses:
+                        src_pose = os.path.join(tmp_poses, f"{best_stem}_top1.pdbqt")
+                        if os.path.isfile(src_pose):
+                            safe_parent = best_stem.split("__conf")[0]
+                            shutil.copyfile(src_pose, os.path.join(save_poses_dir, f"{safe_parent}_top1.pdbqt"))
+
+                res["results"] = agg_results
+                res["n_confs_total"] = len(prep_paths)
+                res["n_ligands"] = len(agg_results)
+                if "n_total" in res:
+                    res["n_total"] = len(agg_results)
+                if "n_scored" in res:
+                    res["n_scored"] = sum(1 for r in agg_results.values() if r.get("cnn_vs") is not None)
+                if "n_docked" in res:
+                    res["n_docked"] = sum(1 for r in agg_results.values() if r.get("cnn_vs") is not None)
+
+                if out_path:
+                    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+                    if out_path.lower().endswith(".json"):
+                        with open(out_path, "w") as f:
+                            json.dump(res, f, indent=2)
+                    else:
+                        has_gs = any("genscore" in r for r in agg_results.values())
+                        with open(out_path, "w", newline="") as f:
+                            w = csv.writer(f)
+                            if has_gs:
+                                w.writerow(["ligand_id", "cnn_vs", "cnn_score", "cnn_affinity", "genscore", "vina_affinity", "n_modes"])
+                                for lid, row in agg_results.items():
+                                    w.writerow([
+                                        lid,
+                                        "" if row.get("cnn_vs") is None else f"{row['cnn_vs']:.6f}",
+                                        "" if row.get("cnn_score") is None else f"{row['cnn_score']:.6f}",
+                                        "" if row.get("cnn_affinity") is None else f"{row['cnn_affinity']:.6f}",
+                                        "" if row.get("genscore") is None else f"{row['genscore']:.6f}",
+                                        "" if row.get("vina_affinity") is None else f"{row['vina_affinity']:.6f}",
+                                        row.get("n_modes", 0),
+                                    ])
+                            else:
+                                w.writerow(["ligand_id", "cnn_vs", "cnn_score", "cnn_affinity", "vina_affinity", "max_cnn_vs", "n_modes"])
+                                for lid, row in agg_results.items():
+                                    _write_csv_row(w, lid, row)
+
             if isinstance(res, dict):
                 res["n_input_smiles"] = len(smiles)
+                res["n_confs_mode"] = eff_n_confs
                 res["failed_ligand_ids"] = failed_ids
             return res
         finally:
             shutil.rmtree(tmp_prep, ignore_errors=True)
+            if tmp_poses:
+                shutil.rmtree(tmp_poses, ignore_errors=True)
     if not ligand_paths:
         raise ValueError("No ligand PDBQT files or SMILES provided.")
     if cfg.get("backend") == "accurate_cuda":
