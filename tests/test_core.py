@@ -417,3 +417,41 @@ def test_issue1_aryl_piperazine_dimorphite_sanitization():
     finally:
         lp._DIMORPHITE_FN = orig_fn
         lp._DIMORPHITE_CHECKED = orig_checked
+
+
+def test_embed_molecule_runtime_error_fallback(tmp_path):
+    """RDKit >=2026.03 can raise RuntimeError (Invariant Violation: bad direction in linearSearch)
+    inside EmbedMolecule; verify smiles_to_pdbqt cleanly falls back to useRandomCoords=True."""
+    from rdkit.Chem import AllChem
+    from unidock_gnina import ligand_prep as lp
+
+    orig_embed = AllChem.EmbedMolecule
+    calls = []
+
+    def _flaky_embed(mol, *args, **kwargs):
+        calls.append((args, kwargs))
+        if not kwargs.get("useRandomCoords", False):
+            raise RuntimeError("Invariant Violation\n\tbad direction in linearSearch")
+        return orig_embed(mol, *args, **kwargs)
+
+    out_ok = tmp_path / "fallback_ok.pdbqt"
+    try:
+        AllChem.EmbedMolecule = _flaky_embed
+        ok = lp.smiles_to_pdbqt("Cc1ccccc1", str(out_ok), protonate_ph74=False, seed=42)
+        assert ok is True
+        assert out_ok.is_file() and "ATOM" in out_ok.read_text()
+        assert len(calls) == 2 and calls[1][1].get("useRandomCoords") is True
+    finally:
+        AllChem.EmbedMolecule = orig_embed
+
+    def _always_fail_embed(mol, *args, **kwargs):
+        raise RuntimeError("Invariant Violation\n\tbad direction in linearSearch")
+
+    out_fail = tmp_path / "fallback_fail.pdbqt"
+    try:
+        AllChem.EmbedMolecule = _always_fail_embed
+        ok2 = lp.smiles_to_pdbqt("Cc1ccccc1", str(out_fail), protonate_ph74=False, seed=42)
+        assert ok2 is False
+        assert not out_fail.exists()
+    finally:
+        AllChem.EmbedMolecule = orig_embed

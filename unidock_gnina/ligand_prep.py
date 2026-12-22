@@ -446,8 +446,17 @@ def smiles_to_pdbqt(
     params = AllChem.ETKDGv3()
     params.randomSeed = seed_32
     params.useSmallRingTorsions = True
-    if AllChem.EmbedMolecule(mol, params) != 0:
-        if AllChem.EmbedMolecule(mol, randomSeed=seed_32, useRandomCoords=True) != 0:
+    try:
+        rc = AllChem.EmbedMolecule(mol, params)
+    except RuntimeError:
+        # RDKit >=2026.03 can raise Invariant Violation (bad direction in linearSearch) on edge-case bridged/macrocyclic ligands
+        rc = -1
+    if rc != 0:
+        try:
+            rc = AllChem.EmbedMolecule(mol, randomSeed=seed_32, useRandomCoords=True)
+        except RuntimeError:
+            return False
+        if rc != 0:
             return False
 
     mmff_rc = -1
