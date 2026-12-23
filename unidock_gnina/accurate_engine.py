@@ -158,6 +158,27 @@ def _zscore_np(x: np.ndarray) -> np.ndarray:
     return (x - float(np.mean(x))) / (s if s > 1e-8 else 1.0)
 
 
+def _greedy_rmsd_dedup(coords_np: np.ndarray, order_idxs: np.ndarray, min_rmsd: float = 1.25, max_keep: int = 32) -> list[int]:
+    """Greedy heavy-atom RMSD deduplication on [M, A, 3] numpy coordinates."""
+    kept: list[int] = []
+    kept_pts: list[np.ndarray] = []
+    r2_thr = float(min_rmsd * min_rmsd)
+    for idx in order_idxs:
+        pts = coords_np[int(idx)]
+        ok = True
+        for kp in kept_pts:
+            diff = pts - kp
+            if float(np.mean(np.sum(diff * diff, axis=-1))) < r2_thr:
+                ok = False
+                break
+        if ok:
+            kept.append(int(idx))
+            kept_pts.append(pts)
+            if len(kept) >= max_keep:
+                break
+    return kept
+
+
 def _score_gnina_3models(
     cnn: HyperCNNScorer,
     bid: int,
@@ -253,6 +274,7 @@ def dock_and_score_accurate(
     prune_margin2: float = 0.0,
     cnn_cascade_topk: int = 24,
     genscore_n_models: int = 3,
+    gs_guided_cluster: bool = True,
     use_compile: bool = True,
     quiet: bool = False,
 ) -> dict:
@@ -357,14 +379,18 @@ def dock_and_score_accurate(
         csv_writer.writerow(["ligand_id", "cnn_vs", "cnn_score", "cnn_affinity", "genscore", "vina_affinity", "n_modes"])
 
     n_total = len(lig_abs)
+    eff_gs_cluster = bool(gs_guided_cluster)
+    eff_mid_frac1 = 0.0 if eff_gs_cluster else float(mid_frac1)
+    eff_prune_margin1 = 0.0 if eff_gs_cluster else float(prune_margin1)
+    eff_chunk_size = min(chunk_size, 256) if eff_gs_cluster else chunk_size
     n_threads = parse_threads if parse_threads > 0 else min(16, os.cpu_count() or 4)
     all_results: dict[str, dict] = {}
     t_dock_all0 = time.perf_counter()
     tot_mc_s = tot_score_s = tot_ref_s = 0.0
 
     try:
-        for ch_start in range(0, n_total, chunk_size):
-            ch_end = min(ch_start + chunk_size, n_total)
+        for ch_start in range(0, n_total, eff_chunk_size):
+            ch_end = min(ch_start + eff_chunk_size, n_total)
             c_paths = lig_abs[ch_start:ch_end]
             c_ids = lig_ids[ch_start:ch_end]
             n_ch = len(c_paths)
@@ -443,7 +469,7 @@ def dock_and_score_accurate(
                                 pk_non["ro_g"].data_ptr(), pk_non["ra_g"].data_ptr(), pk_non["pairs_g"].data_ptr(),
                                 pk_non["n_lig"], chains_tot, base_d, dpr, 0, 0, 10, 10.0, 25.0,
                                 1, 1.2, 1.2, int(pol_start), int(fast_exp),
-                                float(mid_frac1), float(prune_margin1), float(mid_frac2), float(prune_margin2),
+                                float(eff_mid_frac1), float(eff_prune_margin1), float(mid_frac2), float(prune_margin2),
                                 q_non.data_ptr(), bo_non.data_ptr(), 0, int(seed),
                                 cx, cy, cz, float(size[0]), float(size[1]), float(size[2]),
                                 ce_non.data_ptr(), cc_non.data_ptr(), 7 + max_t, s1_mc.cuda_stream,
@@ -455,7 +481,7 @@ def dock_and_score_accurate(
                                 pk_xxs["ro_g"].data_ptr(), pk_xxs["ra_g"].data_ptr(), pk_xxs["pairs_g"].data_ptr(),
                                 pk_xxs["n_lig"], chains_tot, base_d, dpr, 0, 0, 10, 10.0, 25.0,
                                 1, 1.2, 1.2, int(pol_start), int(fast_exp),
-                                float(mid_frac1), float(prune_margin1), float(mid_frac2), float(prune_margin2),
+                                float(eff_mid_frac1), float(eff_prune_margin1), float(mid_frac2), float(prune_margin2),
                                 q_xxs.data_ptr(), bo_xxs.data_ptr(), 0, int(seed),
                                 cx, cy, cz, float(size[0]), float(size[1]), float(size[2]),
                                 ce_xxs.data_ptr(), cc_xxs.data_ptr(), 7 + max_t, s2_mc.cuda_stream,
@@ -507,7 +533,7 @@ def dock_and_score_accurate(
                             n_lig, chains_tot, base_d, dpr, 0, 0, 10, 10.0, 25.0,
                             1, 1.2, 1.2,
                             int(pol_start), int(fast_exp),
-                            float(mid_frac1), float(prune_margin1), float(mid_frac2), float(prune_margin2),
+                            float(eff_mid_frac1), float(eff_prune_margin1), float(mid_frac2), float(prune_margin2),
                             lig_next_chain.data_ptr(), lig_best_ord.data_ptr(),
                             0, int(seed),
                             cx, cy, cz, float(size[0]), float(size[1]), float(size[2]),
@@ -515,17 +541,22 @@ def dock_and_score_accurate(
                         )
 
                     # GPU pooled cross-seed clustering (n_seed_groups=1, cands_per_group=chains_tot, no_clash=1!)
+                    # In pose-prediction mode (eff_gs_cluster), expand up to 512 0.5A modes within a clean 4.5 kcal/mol
+                    # physics window and select the diverse union of Top-32 Hybrid U Top-32 GenScore U Top-32 Vina!
+                    exp_max_m = 512 if eff_gs_cluster else num_modes
+                    exp_min_r = 0.50 if eff_gs_cluster else float(min_rmsd_by_bucket[bid])
+                    exp_er = min(float(energy_range), 4.5) if eff_gs_cluster else float(energy_range)
                     grp_cnt = torch.zeros(n_lig, dtype=torch.int32, device="cuda")
-                    out_v = torch.empty(n_lig * num_modes, dtype=torch.float32, device="cuda")
-                    out_ctr = torch.empty((n_lig * num_modes, 3), dtype=torch.float32, device="cuda")
-                    out_h = torch.empty((n_lig * num_modes, max_a, 3), dtype=torch.float32, device="cuda")
-                    out_cidx = torch.empty(n_lig * num_modes, dtype=torch.int32, device="cuda")
+                    out_v = torch.empty(n_lig * exp_max_m, dtype=torch.float32, device="cuda")
+                    out_ctr = torch.empty((n_lig * exp_max_m, 3), dtype=torch.float32, device="cuda")
+                    out_h = torch.empty((n_lig * exp_max_m, max_a, 3), dtype=torch.float32, device="cuda")
+                    out_cidx = torch.empty(n_lig * exp_max_m, dtype=torch.int32, device="cuda")
                     a_lib.launch_cluster_and_expand_accurate(
                         bid, packed["descs_g"].data_ptr(), packed["lxyz_g"].data_ptr(),
                         packed["par_g"].data_ptr(), packed["ab_g"].data_ptr(), packed["ae_g"].data_ptr(),
                         packed["ro_g"].data_ptr(), packed["ra_g"].data_ptr(), packed["hidx_g"].data_ptr(),
                         cand_e.data_ptr(), cand_c.data_ptr(),
-                        n_lig, 1, chains_tot, num_modes, float(min_rmsd_by_bucket[bid]), float(energy_range), 1,
+                        n_lig, 1, chains_tot, exp_max_m, exp_min_r, exp_er, 1,
                         grp_cnt.data_ptr(), out_v.data_ptr(), out_ctr.data_ptr(), out_h.data_ptr(),
                         out_cidx.data_ptr(), 0,
                     )
@@ -554,7 +585,7 @@ def dock_and_score_accurate(
                     for p_i in range(n_lig):
                         cnt = int(cnts_np[p_i])
                         if cnt > 0:
-                            base_s = p_i * num_modes
+                            base_s = p_i * exp_max_m
                             slots_list.append(np.arange(base_s, base_s + cnt, dtype=np.int32))
                             ligs_list.append(np.full(cnt, p_i, dtype=np.int32))
                         pose_offs.append(pose_offs[-1] + cnt)
@@ -585,56 +616,98 @@ def dock_and_score_accurate(
                         all_pi, all_sig, all_mu, dist_thresh=5.0,
                     ).cpu().numpy()
 
-                    # Two-tier exact GNINA 3-CNN cascade:
-                    # Tier 1: s1 (crossdock_default2018_KD_4) on all modes (~1/3 CNN cost)
-                    # Tier 2: TritonDualDense13 (s2a+s2b) on Top-K preliminary consensus modes per ligand!
-                    use_cascade = (cnn_cascade_topk > 0) and (total_modes > n_lig * cnn_cascade_topk)
-                    if use_cascade:
-                        s1_t, a1_t = cnn.score_model(bid, cells, packed, out_h, out_ctr, slots_g, ligs_g, "s1")
-                        s1_all = s1_t.cpu().numpy()
-                        a1_all = a1_t.cpu().numpy()
-                        keep_global_idxs = []
+                    if eff_gs_cluster:
+                        # GenScore-guided diverse hybrid PosePool: Top-32 Hybrid U Top-32 GenScore U Top-32 Vina!
+                        h_all_np = out_h[slots_g.long()].cpu().numpy()
+                        slots_np = slots_g.cpu().numpy()
+                        sel_g_idxs = []
                         keep_offs = [0]
                         for p_i in range(n_lig):
                             p0, p1 = pose_offs[p_i], pose_offs[p_i + 1]
-                            nm = p1 - p0
-                            if nm == 0:
+                            if p1 == p0:
                                 keep_offs.append(keep_offs[-1])
                                 continue
-                            if nm <= cnn_cascade_topk:
-                                loc = np.arange(nm, dtype=np.int32)
-                            else:
-                                prelim = _zscore_np(s1_all[p0:p1]) + _zscore_np(gs_s_all[p0:p1]) + 0.5 * _zscore_np(-v_all_np[p0:p1])
-                                loc = np.argpartition(prelim, -cnn_cascade_topk)[-cnn_cascade_topk:]
-                            keep_global_idxs.append(p0 + loc)
-                            keep_offs.append(keep_offs[-1] + len(loc))
-                        k_idx_np = np.concatenate(keep_global_idxs).astype(np.int64)
-                        k_idx_g = torch.from_numpy(k_idx_np).cuda()
-                        k_slots_g = slots_g[k_idx_g]
-                        k_ligs_g = ligs_g[k_idx_g]
-                        if triton_dual_dense is not None:
-                            s2a_t, a2a_t, s2b_t, a2b_t = triton_dual_dense.score_both(
-                                bid, cells, packed, out_h, out_ctr, k_slots_g, k_ligs_g
-                            )
-                        else:
-                            s2a_t, a2a_t = cnn.score_model(bid, cells, packed, out_h, out_ctr, k_slots_g, k_ligs_g, "s2a")
-                            s2b_t, a2b_t = cnn.score_model(bid, cells, packed, out_h, out_ctr, k_slots_g, k_ligs_g, "s2b")
-                        gn_s_sub = ((s1_t[k_idx_g] + s2a_t + s2b_t) / 3.0).cpu().numpy()
-                        gn_a_sub = ((a1_t[k_idx_g] + a2a_t + a2b_t) / 3.0).cpu().numpy()
-                        gs_s_sub = gs_s_all[k_idx_np]
-                        v_sub = v_all_np[k_idx_np]
-                        cidx_sub = cidx_all_np[k_idx_np]
-                    else:
+                            nh = int(lig_nh_np[p_i])
+                            pts_p = h_all_np[p0:p1, :nh, :]
+                            gs_p = gs_s_all[p0:p1]
+                            v_p = v_all_np[p0:p1]
+                            hyb_p = _zscore_np(gs_p) + 0.5 * _zscore_np(-v_p)
+                            k_h = _greedy_rmsd_dedup(pts_p, np.argsort(-hyb_p), min_rmsd=1.25, max_keep=32)
+                            k_g = _greedy_rmsd_dedup(pts_p, np.argsort(-gs_p), min_rmsd=1.25, max_keep=32)
+                            k_v = _greedy_rmsd_dedup(pts_p, np.argsort(v_p), min_rmsd=1.25, max_keep=32)
+                            seen_loc: set[int] = set()
+                            union_loc: list[int] = []
+                            for lst in (k_h, k_g, k_v):
+                                for li in lst:
+                                    if li not in seen_loc:
+                                        seen_loc.add(li)
+                                        union_loc.append(li)
+                            sel_g_idxs.append(p0 + np.asarray(union_loc, dtype=np.int64))
+                            keep_offs.append(keep_offs[-1] + len(union_loc))
+                        sel_idx_np = np.concatenate(sel_g_idxs)
+                        sel_idx_g = torch.from_numpy(sel_idx_np).cuda()
+                        sel_slots_g = torch.from_numpy(slots_np[sel_idx_np]).cuda()
+                        sel_ligs_g = ligs_g[sel_idx_g]
                         gn_s_t, gn_a_t = _score_gnina_3models(
-                            cnn, bid, cells, packed, out_h, out_ctr, slots_g, ligs_g,
+                            cnn, bid, cells, packed, out_h, out_ctr, sel_slots_g, sel_ligs_g,
                             triton_dual_dense=triton_dual_dense,
                         )
                         gn_s_sub = gn_s_t.cpu().numpy()
                         gn_a_sub = gn_a_t.cpu().numpy()
-                        gs_s_sub = gs_s_all
-                        v_sub = v_all_np
-                        cidx_sub = cidx_all_np
-                        keep_offs = pose_offs
+                        gs_s_sub = gs_s_all[sel_idx_np]
+                        v_sub = v_all_np[sel_idx_np]
+                        cidx_sub = cidx_all_np[sel_idx_np]
+                    else:
+                        # Two-tier exact GNINA 3-CNN cascade for large-batch virtual screening:
+                        # Tier 1: s1 (crossdock_default2018_KD_4) on all modes (~1/3 CNN cost)
+                        # Tier 2: TritonDualDense13 (s2a+s2b) on Top-K preliminary consensus modes per ligand!
+                        use_cascade = (cnn_cascade_topk > 0) and (total_modes > n_lig * cnn_cascade_topk)
+                        if use_cascade:
+                            s1_t, a1_t = cnn.score_model(bid, cells, packed, out_h, out_ctr, slots_g, ligs_g, "s1")
+                            s1_all = s1_t.cpu().numpy()
+                            a1_all = a1_t.cpu().numpy()
+                            keep_global_idxs = []
+                            keep_offs = [0]
+                            for p_i in range(n_lig):
+                                p0, p1 = pose_offs[p_i], pose_offs[p_i + 1]
+                                nm = p1 - p0
+                                if nm == 0:
+                                    keep_offs.append(keep_offs[-1])
+                                    continue
+                                if nm <= cnn_cascade_topk:
+                                    loc = np.arange(nm, dtype=np.int32)
+                                else:
+                                    prelim = _zscore_np(s1_all[p0:p1]) + _zscore_np(gs_s_all[p0:p1]) + 0.5 * _zscore_np(-v_all_np[p0:p1])
+                                    loc = np.argpartition(prelim, -cnn_cascade_topk)[-cnn_cascade_topk:]
+                                keep_global_idxs.append(p0 + loc)
+                                keep_offs.append(keep_offs[-1] + len(loc))
+                            k_idx_np = np.concatenate(keep_global_idxs).astype(np.int64)
+                            k_idx_g = torch.from_numpy(k_idx_np).cuda()
+                            k_slots_g = slots_g[k_idx_g]
+                            k_ligs_g = ligs_g[k_idx_g]
+                            if triton_dual_dense is not None:
+                                s2a_t, a2a_t, s2b_t, a2b_t = triton_dual_dense.score_both(
+                                    bid, cells, packed, out_h, out_ctr, k_slots_g, k_ligs_g
+                                )
+                            else:
+                                s2a_t, a2a_t = cnn.score_model(bid, cells, packed, out_h, out_ctr, k_slots_g, k_ligs_g, "s2a")
+                                s2b_t, a2b_t = cnn.score_model(bid, cells, packed, out_h, out_ctr, k_slots_g, k_ligs_g, "s2b")
+                            gn_s_sub = ((s1_t[k_idx_g] + s2a_t + s2b_t) / 3.0).cpu().numpy()
+                            gn_a_sub = ((a1_t[k_idx_g] + a2a_t + a2b_t) / 3.0).cpu().numpy()
+                            gs_s_sub = gs_s_all[k_idx_np]
+                            v_sub = v_all_np[k_idx_np]
+                            cidx_sub = cidx_all_np[k_idx_np]
+                        else:
+                            gn_s_t, gn_a_t = _score_gnina_3models(
+                                cnn, bid, cells, packed, out_h, out_ctr, slots_g, ligs_g,
+                                triton_dual_dense=triton_dual_dense,
+                            )
+                            gn_s_sub = gn_s_t.cpu().numpy()
+                            gn_a_sub = gn_a_t.cpu().numpy()
+                            gs_s_sub = gs_s_all
+                            v_sub = v_all_np
+                            cidx_sub = cidx_all_np
+                            keep_offs = pose_offs
 
                     # Select winning Top-1 pose per ligand via parameter-free consensus
                     win_p_idxs = []
