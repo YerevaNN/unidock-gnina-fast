@@ -2290,15 +2290,18 @@ void launch_accurate_vina_mc_stream(
     int n_init = n_ligands * 9;
     init_acc_queues_kernel<<<(n_init + 255) / 256, 256, 0, st>>>(g_lig_next_chain, g_lig_best_ord, n_ligands);
 
-    // Single-ligand / low-batch path (n_ligands < 8): upgraded Warp-32 cooperative kernel (~1.72x faster!)
-    if (n_ligands < 8 && force_bpl >= 0 && bucket_id >= 0) {
+    // Single-ligand / low-batch path (n_ligands < 8) + ALL Bucket 1 & 2 batches:
+    // Warp-32 cooperative kernel keeps 128-192B stack (0 spills) vs 4.5-7.4KB local-mem stack in fastbatch!
+    bool use_warp = (force_bpl >= 0 && bucket_id >= 0) && (n_ligands < 8 || bucket_id >= 1);
+    if (use_warp) {
         int dev = 0, max_smem = 49152, sm_cnt = 108;
         cudaGetDevice(&dev);
         cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
         cudaDeviceGetAttribute(&sm_cnt, cudaDevAttrMultiProcessorCount, dev);
         #define LAUNCH_WARP(MA, MT, MR, MP, SEST) do { \
             size_t ws_sz = sizeof(WarpMCState<MA, MT, MR>); \
-            int nw = ((size_t)(SEST) + 4 * ws_sz <= (size_t)max_smem) ? 4 : 2; \
+            int nw = (bucket_id >= 1 && (size_t)(SEST) + 8 * ws_sz <= (size_t)max_smem && (bucket_id == 2 ? (max_smem >= 170000) : (max_smem >= 100000))) \
+                ? 8 : (((size_t)(SEST) + 4 * ws_sz <= (size_t)max_smem) ? 4 : 2); \
             size_t dyn_bytes = (size_t)nw * ws_sz; \
             if ((size_t)(SEST) + dyn_bytes > 48000) { \
                 cudaFuncSetAttribute( \
@@ -2307,8 +2310,8 @@ void launch_accurate_vina_mc_stream(
                     (int)dyn_bytes); \
             } \
             int max_b = max(1, (chains_per_lig + nw - 1) / nw); \
-            int mult = (bucket_id == 2) ? 2 : 8; \
-            int default_b = max(4, (mult * sm_cnt + n_ligands - 1) / n_ligands); \
+            int mult = (bucket_id == 2) ? 2 : ((bucket_id == 1) ? 4 : 8); \
+            int default_b = max(2, (mult * sm_cnt + n_ligands - 1) / n_ligands); \
             int want_b = (force_bpl > 0) ? force_bpl : default_b; \
             int blocks_per_lig = min(want_b, max_b); \
             dim3 grid(n_ligands, blocks_per_lig); \
@@ -2481,6 +2484,105 @@ void launch_refine_genscore_vina_cuda(
         LAUNCH_REF(128, 32, 33, 4096);
     }
     #undef LAUNCH_REF
+}
+
+// ============================================================================
+// PART 4: BIT-EXACT GPU POSEPOOL GREEDY RMSD DEDUPLICATION (1 WARP / LIST)
+//   Eliminates GPU->CPU copy of [N*512, MAX_A, 3] and Python/NumPy dedup loops!
+// ============================================================================
+__global__ void gs_posepool_dedup_kernel(
+    const float* __restrict__ heavy_xyz,  // [n_lig * exp_max_m, max_a, 3]
+    const int* __restrict__ lig_cnts,     // [n_lig]
+    const int* __restrict__ lig_nh,       // [n_lig]
+    const int* __restrict__ orders,       // [n_lig * 3 * max_cand]
+    int n_lig,
+    int exp_max_m,
+    int max_cand,
+    int max_a,
+    float r2_thr,
+    int max_keep,
+    int* __restrict__ out_kept,           // [n_lig * 3 * max_keep]
+    int* __restrict__ out_nkept           // [n_lig * 3]
+) {
+    int task = blockIdx.x;
+    if (task >= n_lig * 3) return;
+    int lig_idx = task / 3;
+    int lane = threadIdx.x; // 0..31 (max_keep <= 32)
+
+    int cnt = lig_cnts[lig_idx];
+    int nh = lig_nh[lig_idx];
+    if (cnt <= 0 || nh <= 0) {
+        if (lane == 0) out_nkept[task] = 0;
+        return;
+    }
+
+    __shared__ float s_cand[128][3];
+    __shared__ size_t s_kept_slot[32];
+    const int* ord = orders + (size_t)task * (size_t)max_cand;
+    int* kept_dst = out_kept + (size_t)task * (size_t)max_keep;
+    size_t base_slot = (size_t)lig_idx * (size_t)exp_max_m;
+    size_t pose_stride = (size_t)max_a * 3;
+    float inv_nh = 1.0f / (float)nh;
+    int n_kept = 0;
+    int lim_keep = (max_keep <= 32) ? max_keep : 32;
+
+    for (int ci = 0; ci < cnt; ++ci) {
+        int idx = ord[ci];
+        size_t cand_slot = base_slot + (size_t)idx;
+        const float* c_ptr = heavy_xyz + cand_slot * pose_stride;
+        for (int a = lane; a < nh; a += 32) {
+            s_cand[a][0] = c_ptr[3 * a + 0];
+            s_cand[a][1] = c_ptr[3 * a + 1];
+            s_cand[a][2] = c_ptr[3 * a + 2];
+        }
+        __syncwarp();
+
+        bool clash = false;
+        if (lane < n_kept) {
+            const float* k_ptr = heavy_xyz + s_kept_slot[lane] * pose_stride;
+            float s2 = 0.0f;
+            for (int a = 0; a < nh; ++a) {
+                float dx = s_cand[a][0] - k_ptr[3 * a + 0];
+                float dy = s_cand[a][1] - k_ptr[3 * a + 1];
+                float dz = s_cand[a][2] - k_ptr[3 * a + 2];
+                s2 += dx * dx + dy * dy + dz * dz;
+            }
+            if (s2 * inv_nh < r2_thr) clash = true;
+        }
+        unsigned mask = __ballot_sync(0xffffffffu, clash);
+        if (mask == 0u) {
+            if (lane == 0) {
+                s_kept_slot[n_kept] = cand_slot;
+                kept_dst[n_kept] = idx;
+            }
+            n_kept++;
+            __syncwarp();
+            if (n_kept >= lim_keep) break;
+        }
+    }
+    if (lane == 0) out_nkept[task] = n_kept;
+}
+
+void launch_gs_posepool_dedup_gpu(
+    const float* heavy_xyz,
+    const int* lig_cnts,
+    const int* lig_nh,
+    const int* orders,
+    int n_lig,
+    int exp_max_m,
+    int max_cand,
+    int max_a,
+    float min_rmsd,
+    int max_keep,
+    int* out_kept,
+    int* out_nkept
+) {
+    if (n_lig <= 0) return;
+    gs_posepool_dedup_kernel<<<n_lig * 3, 32>>>(
+        heavy_xyz, lig_cnts, lig_nh, orders,
+        n_lig, exp_max_m, max_cand, max_a,
+        min_rmsd * min_rmsd, max_keep, out_kept, out_nkept
+    );
 }
 
 }

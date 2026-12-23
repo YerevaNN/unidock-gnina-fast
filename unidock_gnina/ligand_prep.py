@@ -677,22 +677,41 @@ def smiles_to_pdbqt_confs(
         mmff_props = AllChem.MMFFGetMoleculeProperties(mol_h)
     except Exception:
         mmff_props = None
-    for cid in cids:
-        e = 0.0
+    mmff_threads = int(num_threads) if num_threads is not None else min(8, os.cpu_count() or 1)
+    conf_ids = [c.GetId() for c in mol_h.GetConformers()]
+    opt_done = False
+    if conf_ids and len(conf_ids) == len(cids):
         try:
             if mmff_props is not None:
-                ff = AllChem.MMFFGetMoleculeForceField(mol_h, mmff_props, confId=cid)
-                if ff is not None:
-                    ff.Minimize(maxIts=200)
-                    e = float(ff.CalcEnergy())
+                res_opt = AllChem.MMFFOptimizeMoleculeConfs(
+                    mol_h, numThreads=max(1, mmff_threads), maxIters=200
+                )
             else:
-                ff = AllChem.UFFGetMoleculeForceField(mol_h, confId=cid)
-                if ff is not None:
-                    ff.Minimize(maxIts=200)
-                    e = float(ff.CalcEnergy())
+                res_opt = AllChem.UFFOptimizeMoleculeConfs(
+                    mol_h, numThreads=max(1, mmff_threads), maxIters=200
+                )
+            if len(res_opt) == len(conf_ids):
+                energies = [(float(r[1]), int(cid)) for r, cid in zip(res_opt, conf_ids)]
+                opt_done = True
         except Exception:
-            pass
-        energies.append((e, cid))
+            opt_done = False
+    if not opt_done:
+        for cid in cids:
+            e = 0.0
+            try:
+                if mmff_props is not None:
+                    ff = AllChem.MMFFGetMoleculeForceField(mol_h, mmff_props, confId=cid)
+                    if ff is not None:
+                        ff.Minimize(maxIts=200)
+                        e = float(ff.CalcEnergy())
+                else:
+                    ff = AllChem.UFFGetMoleculeForceField(mol_h, confId=cid)
+                    if ff is not None:
+                        ff.Minimize(maxIts=200)
+                        e = float(ff.CalcEnergy())
+            except Exception:
+                pass
+            energies.append((e, cid))
     energies.sort(key=lambda x: x[0])
 
     ring_atoms = sorted(

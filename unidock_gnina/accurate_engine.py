@@ -149,6 +149,12 @@ def _bind_accurate_cuda_lib(so_path: str) -> ctypes.CDLL:
         ctypes.c_float, ctypes.c_float,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
     ]
+    lib.launch_gs_posepool_dedup_gpu.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_float, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_void_p,
+    ]
     return lib
 
 
@@ -197,7 +203,7 @@ def _score_gnina_3models(
     if n == 0:
         z = torch.zeros(0, dtype=torch.float32, device="cuda")
         return z, z
-    if n <= 80 and cnn._rec_static is None:
+    if n <= 80:
         # Bucket to fixed shapes {1, 16, 32, 64, 80} so cuDNN benchmark never re-tunes per-N!
         nb = 1 if n == 1 else (16 if n <= 16 else (32 if n <= 32 else (64 if n <= 64 else 80)))
         sl = slots_g if n == nb else torch.cat([slots_g, slots_g[:1].expand(nb - n)])
@@ -617,8 +623,32 @@ def dock_and_score_accurate(
                     ).cpu().numpy()
 
                     if eff_gs_cluster:
-                        # GenScore-guided diverse hybrid PosePool: Top-32 Hybrid U Top-32 GenScore U Top-32 Vina!
-                        h_all_np = out_h[slots_g.long()].cpu().numpy()
+                        # GenScore-guided diverse hybrid PosePool on GPU: Top-32 Hybrid U Top-32 GenScore U Top-32 Vina!
+                        # Zero D2H copy of heavy coordinates (out_h); 100% exact greedy RMSD order on GPU!
+                        max_cand = int(cnts_np.max())
+                        max_keep = 32
+                        ord_np = np.zeros((n_lig, 3, max_cand), dtype=np.int32)
+                        for p_i in range(n_lig):
+                            p0, p1 = pose_offs[p_i], pose_offs[p_i + 1]
+                            cnt = p1 - p0
+                            if cnt <= 0:
+                                continue
+                            gs_p = gs_s_all[p0:p1]
+                            v_p = v_all_np[p0:p1]
+                            hyb_p = _zscore_np(gs_p) + 0.5 * _zscore_np(-v_p)
+                            ord_np[p_i, 0, :cnt] = np.argsort(-hyb_p).astype(np.int32)
+                            ord_np[p_i, 1, :cnt] = np.argsort(-gs_p).astype(np.int32)
+                            ord_np[p_i, 2, :cnt] = np.argsort(v_p).astype(np.int32)
+                        ord_g = torch.from_numpy(ord_np).cuda()
+                        kept_g = torch.empty((n_lig, 3, max_keep), dtype=torch.int32, device="cuda")
+                        nkept_g = torch.zeros((n_lig, 3), dtype=torch.int32, device="cuda")
+                        a_lib.launch_gs_posepool_dedup_gpu(
+                            out_h.data_ptr(), grp_cnt.data_ptr(), packed["lig_nh_g"].data_ptr(),
+                            ord_g.data_ptr(), n_lig, exp_max_m, max_cand, max_a,
+                            1.25, max_keep, kept_g.data_ptr(), nkept_g.data_ptr(),
+                        )
+                        kept_np = kept_g.cpu().numpy()
+                        nkept_np = nkept_g.cpu().numpy()
                         slots_np = slots_g.cpu().numpy()
                         sel_g_idxs = []
                         keep_offs = [0]
@@ -627,18 +657,12 @@ def dock_and_score_accurate(
                             if p1 == p0:
                                 keep_offs.append(keep_offs[-1])
                                 continue
-                            nh = int(lig_nh_np[p_i])
-                            pts_p = h_all_np[p0:p1, :nh, :]
-                            gs_p = gs_s_all[p0:p1]
-                            v_p = v_all_np[p0:p1]
-                            hyb_p = _zscore_np(gs_p) + 0.5 * _zscore_np(-v_p)
-                            k_h = _greedy_rmsd_dedup(pts_p, np.argsort(-hyb_p), min_rmsd=1.25, max_keep=32)
-                            k_g = _greedy_rmsd_dedup(pts_p, np.argsort(-gs_p), min_rmsd=1.25, max_keep=32)
-                            k_v = _greedy_rmsd_dedup(pts_p, np.argsort(v_p), min_rmsd=1.25, max_keep=32)
                             seen_loc: set[int] = set()
                             union_loc: list[int] = []
-                            for lst in (k_h, k_g, k_v):
-                                for li in lst:
+                            for li_list in range(3):
+                                nk_l = int(nkept_np[p_i, li_list])
+                                for ci_k in range(nk_l):
+                                    li = int(kept_np[p_i, li_list, ci_k])
                                     if li not in seen_loc:
                                         seen_loc.add(li)
                                         union_loc.append(li)
