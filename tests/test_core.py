@@ -428,9 +428,15 @@ def test_embed_molecule_runtime_error_fallback(tmp_path):
     orig_embed = AllChem.EmbedMolecule
     calls = []
 
+    def _is_rand(args, kwargs):
+        return bool(
+            kwargs.get("useRandomCoords", False)
+            or (args and getattr(args[0], "useRandomCoords", False))
+        )
+
     def _flaky_embed(mol, *args, **kwargs):
         calls.append((args, kwargs))
-        if not kwargs.get("useRandomCoords", False):
+        if not _is_rand(args, kwargs):
             raise RuntimeError("Invariant Violation\n\tbad direction in linearSearch")
         return orig_embed(mol, *args, **kwargs)
 
@@ -440,7 +446,7 @@ def test_embed_molecule_runtime_error_fallback(tmp_path):
         ok = lp.smiles_to_pdbqt("Cc1ccccc1", str(out_ok), protonate_ph74=False, seed=42)
         assert ok is True
         assert out_ok.is_file() and "ATOM" in out_ok.read_text()
-        assert len(calls) == 2 and calls[1][1].get("useRandomCoords") is True
+        assert len(calls) == 2 and _is_rand(*calls[1])
     finally:
         AllChem.EmbedMolecule = orig_embed
 
@@ -489,8 +495,8 @@ def test_configurable_n_confs_and_adaptive_ring_selection(tmp_path):
     for p, pid in zip(paths_auto, parents_auto):
         by_p.setdefault(pid, []).append(p)
     assert len(by_p["flat"]) == 1 and by_p["flat"][0].endswith("flat.pdbqt")
-    assert 2 <= len(by_p["macro"]) <= 4
-    assert 2 <= len(by_p["sat2"]) <= 4
+    assert 2 <= len(by_p["macro"]) <= 6
+    assert 2 <= len(by_p["sat2"]) <= 6
     for p in paths_auto:
         txt = open(p).read()
         assert "ATOM" in txt and "nan" not in txt.lower() and " G0" not in txt

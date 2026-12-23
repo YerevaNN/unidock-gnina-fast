@@ -446,6 +446,8 @@ def smiles_to_pdbqt(
     params = AllChem.ETKDGv3()
     params.randomSeed = seed_32
     params.useSmallRingTorsions = True
+    if hasattr(params, "timeout"):
+        params.timeout = 5
     try:
         rc = AllChem.EmbedMolecule(mol, params)
     except RuntimeError:
@@ -453,7 +455,12 @@ def smiles_to_pdbqt(
         rc = -1
     if rc != 0:
         try:
-            rc = AllChem.EmbedMolecule(mol, randomSeed=seed_32, useRandomCoords=True)
+            params_fb = AllChem.ETKDGv3()
+            params_fb.randomSeed = seed_32
+            params_fb.useRandomCoords = True
+            if hasattr(params_fb, "timeout"):
+                params_fb.timeout = 5
+            rc = AllChem.EmbedMolecule(mol, params_fb)
         except RuntimeError:
             return False
         if rc != 0:
@@ -544,14 +551,15 @@ def smiles_to_pdbqt_confs(
     seed: int = 42,
     use_dimorphite: bool = True,
     desalt: bool = True,
+    num_threads: int | None = None,
 ) -> list[str]:
     """Convert SMILES into 1..K ring-RMSD-diverse 3D PDBQT conformers.
 
     - `n_confs=1`: single ETKDGv3 conformer (`{safe_lid}.pdbqt`), bit-identical to `smiles_to_pdbqt`.
-    - `n_confs="auto"`: ring-aware adaptive conformer count (1 for flat/acyclic molecules whose
-      rotatable bonds are already sampled by torsional MC; up to 2 for 1 non-aromatic 5-6 ring;
-      up to 4 for >=7-membered macrocycles or >=2 non-aromatic rings).
-    - `n_confs=K` (int > 1): up to K diverse ETKDGv3 conformers pruned by ring/heavy-atom RMSD.
+    - `n_confs="auto"`: ring-aware adaptive `srETKDGv3` + MMFF94 conformer pool (1 lowest-energy
+      out of 6 for flat/acyclic ligands; up to 3 out of 32 for 1 non-aromatic ring; up to 6 out
+      of 64 for >=7-membered macrocycles or >=2 non-aromatic rings).
+    - `n_confs=K` (int > 1): up to K diverse `srETKDGv3` conformers pruned by ring/heavy-atom RMSD.
     """
     eff = _normalize_n_confs(n_confs)
     out_p = Path(out_dir)
@@ -587,42 +595,77 @@ def smiles_to_pdbqt_confs(
     if mol is None or mol.GetNumAtoms() == 0:
         return []
 
+    # Guard organometallic/transition-metal chelates (e.g. Fe-porphyrin) where 24-conf ETKDGv3 can loop in C++
+    _non_organic_metal = any(
+        a.GetAtomicNum() not in (1, 5, 6, 7, 8, 9, 14, 15, 16, 17, 34, 35, 53)
+        for a in mol.GetAtoms()
+    )
     n_non_arom, max_rsz = _ring_complexity(mol)
     if eff == "auto":
-        if max_rsz >= 7 or n_non_arom >= 2:
-            target_k, n_pool = 4, 24
-        elif n_non_arom == 1:
-            target_k, n_pool = 2, 12
-        else:
-            # 0 non-aromatic rings: torsional MC samples all acyclic torsions freely -> fast 1-conf path
+        if _non_organic_metal:
             p = out_p / f"{safe_lid}.pdbqt"
             ok = smiles_to_pdbqt(
                 smiles, p, protonate_ph74=protonate_ph74, ph=ph,
                 seed=seed, use_dimorphite=use_dimorphite, desalt=desalt,
             )
             return [str(p)] if ok else []
+        if max_rsz >= 7 or n_non_arom >= 2:
+            target_k, n_pool = 6, 64
+        elif n_non_arom == 1:
+            target_k, n_pool = 3, 32
+        else:
+            # 0 non-aromatic rings: pick lowest-MMFF-energy conformer out of a 6-conf srETKDGv3 pool
+            target_k, n_pool = 1, 6
     else:
         target_k = int(eff)
         n_pool = max(12, target_k * 6)
 
     mol_h = Chem.AddHs(mol)
     seed_32 = (int(seed) & 0x7FFFFFFF) or 1
-    params = AllChem.ETKDGv3()
+    params = AllChem.srETKDGv3() if hasattr(AllChem, "srETKDGv3") else AllChem.ETKDGv3()
     params.randomSeed = seed_32
     params.useSmallRingTorsions = True
-    params.pruneRmsThresh = 0.25
-    params.numThreads = 1
+    if hasattr(params, "useMacrocycleTorsions"):
+        params.useMacrocycleTorsions = True
+    if hasattr(params, "useMacrocycle14config"):
+        params.useMacrocycle14config = True
+    params.pruneRmsThresh = 0.15
+    eff_threads = int(num_threads) if num_threads is not None else min(4, os.cpu_count() or 1)
+    params.numThreads = max(1, eff_threads)
+    if hasattr(params, "timeout"):
+        # Hard C++ per-call cap prevents multi-minute stalls on strained spiro/ansa macrocycles (e.g. 2yge, 2x00)
+        params.timeout = 4
     try:
-        cids = list(AllChem.EmbedMultipleConfs(mol_h, numConfs=n_pool, params=params))
+        cids = [int(c) for c in AllChem.EmbedMultipleConfs(mol_h, numConfs=n_pool, params=params) if int(c) >= 0]
     except RuntimeError:
         cids = []
     if not cids:
         try:
-            cids = list(
-                AllChem.EmbedMultipleConfs(
-                    mol_h, numConfs=target_k, randomSeed=seed_32, useRandomCoords=True
-                )
-            )
+            params_fb = AllChem.ETKDGv3()
+            params_fb.randomSeed = seed_32
+            params_fb.useRandomCoords = True
+            params_fb.numThreads = max(1, eff_threads)
+            if hasattr(params_fb, "timeout"):
+                params_fb.timeout = 4
+            cids = [
+                int(c)
+                for c in AllChem.EmbedMultipleConfs(mol_h, numConfs=target_k, params=params_fb)
+                if int(c) >= 0
+            ]
+        except RuntimeError:
+            cids = []
+    if not cids:
+        # Final single-conformer distance-geometry fallback for ultra-strained cages/spiro-macrocycles
+        try:
+            params_last = AllChem.ETKDGv3()
+            params_last.randomSeed = seed_32
+            params_last.useRandomCoords = True
+            params_last.enforceChirality = False
+            if hasattr(params_last, "timeout"):
+                params_last.timeout = 4
+            rc = AllChem.EmbedMolecule(mol_h, params_last)
+            if rc >= 0:
+                cids = [int(rc)]
         except RuntimeError:
             cids = []
     if not cids:
@@ -640,12 +683,12 @@ def smiles_to_pdbqt_confs(
             if mmff_props is not None:
                 ff = AllChem.MMFFGetMoleculeForceField(mol_h, mmff_props, confId=cid)
                 if ff is not None:
-                    ff.Minimize(maxIts=150)
+                    ff.Minimize(maxIts=200)
                     e = float(ff.CalcEnergy())
             else:
                 ff = AllChem.UFFGetMoleculeForceField(mol_h, confId=cid)
                 if ff is not None:
-                    ff.Minimize(maxIts=150)
+                    ff.Minimize(maxIts=200)
                     e = float(ff.CalcEnergy())
         except Exception:
             pass
@@ -720,6 +763,7 @@ def _mp_prep_chunk(chunk_args):
             cpaths = smiles_to_pdbqt_confs(
                 smi, out_p, safe_lid, n_confs=n_confs,
                 protonate_ph74=protonate_ph74, ph=ph, seed=seed + idx, desalt=desalt,
+                num_threads=1,
             )
             for cp in cpaths:
                 kept.append([cp, orig_lid])
