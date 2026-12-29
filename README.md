@@ -120,4 +120,4 @@ If you use `unidock-gnina-fast` in your research, **please cite GNINA, GenScore,
 
 ## License
 
-Licensed under the **Apache License 2.0** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
+Licensed under the **PolyForm Noncommercial License 1.0.0** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)) — free for academic, personal, and non-profit research use; commercial use requires a paid commercial license from YerevaNN (https://yerevann.com). *(Releases prior to this license change remain available under their original Apache License 2.0 terms.)*

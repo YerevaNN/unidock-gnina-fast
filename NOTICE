@@ -1,7 +1,13 @@
-unidock-gnina-fast
-Copyright 2026 YerevaNN
+Required Notice: Copyright 2026 YerevaNN (https://yerevann.com)
 
-This project builds on and integrates the following upstream open-source projects:
+unidock-gnina-fast is licensed under the PolyForm Noncommercial License 1.0.0.
+See LICENSE for full terms (https://polyformproject.org/licenses/noncommercial/1.0.0).
+
+For commercial licensing inquiries (enterprise R&D, commercial virtual screening,
+or cloud BYOC deployment), please contact YerevaNN (https://yerevann.com).
+
+This project builds on and integrates the following upstream open-source projects,
+which remain subject to their respective original licenses:
 
 1. GNINA (https://github.com/gnina/gnina)
    Copyright (c) David Ryan Koes, University of Pittsburgh, and contributors.
@@ -13,12 +19,15 @@ This project builds on and integrates the following upstream open-source project
      and piecewise Gaussian-quadratic voxelization (libmolgrid) follow GNINA
      and Smina specifications.
 
-2. Uni-Dock (https://github.com/dptech-corp/Uni-Dock)
+2. GenScore (https://github.com/sc8668/GenScore)
+   - Official unmodified GT_ft_0.5 checkpoints are downloaded externally and
+     used unmodified.
+
+3. Uni-Dock (https://github.com/dptech-corp/Uni-Dock)
    Copyright (c) DP Technology and contributors.
    Licensed under Apache License 2.0.
-   - Used as the external GPU-accelerated molecular docking engine for Stage 1
-     pose generation.
+   - Optional external GPU-accelerated molecular docking backend.
 
-3. AutoDock Vina (https://github.com/ccsb-scripps/AutoDock-Vina) and
+4. AutoDock Vina (https://github.com/ccsb-scripps/AutoDock-Vina) and
    Smina (https://sourceforge.net/projects/smina/)
    - Scoring function definitions and PDBQT atom typing conventions.
